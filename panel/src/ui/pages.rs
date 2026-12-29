@@ -371,6 +371,19 @@ pub fn acoustic(s: &State) -> Vec<El> {
     }
     page.push(scenery::acoustic_view(l, s.live.is_some(), on, live));
 
+    if let Some(cal) = live.and_then(|a| a.calibration.as_ref()) {
+        if matches!(cal.stage.as_str(), "warmup" | "recording") {
+            let cancel_btn = button(l, "cancel-calibration", "Cancel", None, Tone::Danger, true, |s, _| {
+                s.cancel_calibration();
+            });
+            let title = format!("Calibrating {}", human_sound_name(&cal.sound));
+            let note = "Desktop triggers stay paused while recording. Only compact spectral signatures are saved.";
+            page.push(notice(l, "calibrating-banner", &icons::ACOUSTIC, &title, note, Some(cancel_btn)));
+        } else if cal.stage == "error" {
+            page.push(notice(l, "cal-error", &icons::WARNING, "Calibration failed", &cal.message, None));
+        }
+    }
+
     let modes = Mode::ALL.map(|m| (m, m.name()));
     let mode_note = match mode {
         Some(Mode::Desktop) => {
@@ -386,9 +399,6 @@ pub fn acoustic(s: &State) -> Vec<El> {
                    and never kept or sent anywhere.";
     let test_btn = button(l, "test-meter", "Live test", None, Tone::Plain, true, |s, _| {
         s.launch_acoustic_test();
-    });
-    let cal_btn = button(l, "calibrate-sound", "Calibrate", None, Tone::Plain, true, |s, _| {
-        s.launch_acoustic_calibrate();
     });
     page.push(section(
         l,
@@ -407,10 +417,10 @@ pub fn acoustic(s: &State) -> Vec<El> {
                 |s, m| s.set_acoustic_mode(*m),
             ),
             told(l, "source", "Microphone in use", &acoustic_source(s, on), Some(test_btn)),
-            told(l, "profile", "Personal sound profile", &acoustic_profile_note(live), Some(cal_btn)),
         ],
     ));
 
+    page.push(acoustic_calibration_section(s, known));
     page.push(acoustic_triggers_list(s));
 
     let snr = s.number("acoustic.vad_snr_db").map(|v| v as f32);
@@ -422,12 +432,24 @@ pub fn acoustic(s: &State) -> Vec<El> {
         shown: snr.map(|v| format!("+{v:.1} dB")).unwrap_or_default(),
         enabled: known,
     };
+    let gap = s.number("acoustic.double_click_window_ms").map(|v| v as f32);
+    let gap_range = Range {
+        value: gap,
+        min: 200.0,
+        max: 650.0,
+        step: 10.0,
+        shown: gap.map(|v| format!("{v:.0} ms")).unwrap_or_default(),
+        enabled: known,
+    };
     page.push(section(
         l,
         "guards",
         "Guards & sensitivity",
         [
             slider(l, "vad-snr", "Trigger threshold", snr_range, |s, v, done| s.set_vad_snr(v, done)),
+            slider(l, "double-click-gap", "Double-click gap", gap_range, |s, v, done| {
+                s.set_double_click_gap(v, done)
+            }),
             toggle(
                 l,
                 "typing-guard",
@@ -460,6 +482,115 @@ pub fn acoustic(s: &State) -> Vec<El> {
     page
 }
 
+fn acoustic_calibration_section(s: &State, known: bool) -> El {
+    let l = &s.look;
+    let live = s.acoustic();
+    let daemon_up = s.live.is_some();
+    let active_cal = live.and_then(|a| a.calibration.as_ref()).filter(|c| matches!(c.stage.as_str(), "warmup" | "recording"));
+    let busy = active_cal.is_some();
+    let can_start = daemon_up && known && !busy;
+
+    let presets: [(&str, &str, &str); 4] = [
+        ("click", "Tongue click", "Single & double click — record 10 crisp clicks"),
+        ("pop", "Lip pop", "Media pause or scratchpad — record 10 clean pops"),
+        ("keyboard", "Keyboard noise (reject)", "Type normally for 12 keys so keystrokes never trigger"),
+        ("hiss", "Soft hiss (hold)", "Spatial clutch hold — record 8 short hiss bursts"),
+    ];
+
+    let mut rows = Vec::new();
+    for (id, title, hint) in presets {
+        rows.push(calibration_row(l, id, title, hint, live, active_cal, can_start));
+    }
+    if let Some(a) = live {
+        for cls in &a.profile_classes {
+            if !presets.iter().any(|(id, _, _)| *id == cls.name) {
+                let title = human_sound_name(&cls.name);
+                let hint = if cls.negative {
+                    "Custom negative reject class"
+                } else if cls.sustained {
+                    "Custom sustained hold sound"
+                } else {
+                    "Custom discrete trigger sound"
+                };
+                rows.push(calibration_row(l, &cls.name, &title, hint, live, active_cal, can_start));
+            }
+        }
+    }
+    section(l, "calibration", "Calibration", rows)
+}
+
+fn calibration_row(
+    l: &Look,
+    sound_id: &str,
+    title: &str,
+    hint: &str,
+    live: Option<&crate::model::Acoustic>,
+    active_cal: Option<&crate::model::CalibrationStatus>,
+    can_start: bool,
+) -> El {
+    let info = live.and_then(|a| a.class_info(sound_id));
+    let trained = info.is_some()
+        || live.is_some_and(|a| a.profile_sounds.iter().any(|p| p == sound_id));
+    let is_this = active_cal.is_some_and(|c| c.sound == sound_id);
+
+    let note = if is_this {
+        let c = active_cal.unwrap();
+        if c.stage == "warmup" {
+            "Measuring room noise…".to_owned()
+        } else {
+            format!("Recording {}/{} — {}", c.collected, c.target, c.message)
+        }
+    } else if let Some(c) = info {
+        format!("Calibrated · {} samples · {}% match · {hint}", c.sample_count, c.consistency_pct)
+    } else if trained {
+        format!("Calibrated · {hint}")
+    } else {
+        hint.to_owned()
+    };
+
+    let sound_owned = sound_id.to_owned();
+    let sound_clear = sound_id.to_owned();
+    let actions = if is_this {
+        row().key("actions").py(4.0).child(button(l, "cancel", "Cancel", None, Tone::Danger, true, |s, _| {
+            s.cancel_calibration();
+        }))
+    } else {
+        let label = if trained { "Retrain" } else { "Train" };
+        let train_btn = button(l, "train", label, None, Tone::Plain, can_start, move |s, _| {
+            s.start_calibration(&sound_owned);
+        });
+        let clear_btn = trained.then(|| {
+            icon_button(l, "clear", &format!("Clear {title}"), &icons::TRASH, can_start, move |s, _| {
+                s.clear_calibration(&sound_clear);
+            })
+        });
+        row().key("actions").gap(6.0).py(4.0).items_center().child(train_btn).children(clear_btn)
+    };
+
+    let left = col()
+        .key("name")
+        .grow(1.0)
+        .min_w(156.0)
+        .flex_basis(156.0)
+        .pr(12.0)
+        .py(8.0)
+        .gap(1.0)
+        .a11y_hidden()
+        .child(text(title).key("title").font(BODY).color(l.ink).truncate())
+        .child(text(note).key("note").font(NOTE).color(l.muted).wrap());
+
+    row()
+        .key(format!("cal-{sound_id}"))
+        .min_h(36.0)
+        .px(8.0)
+        .gap(0.0)
+        .flex_wrap()
+        .items_center()
+        .radius(8.0)
+        .child(left)
+        .child(actions)
+}
+
 fn acoustic_source(s: &State, on: bool) -> String {
     let saved = s.config.as_ref().and_then(|c| c.text("acoustic.device")).unwrap_or("auto");
     let wanted = if saved == "auto" { "system default mic (auto)" } else { saved };
@@ -467,16 +598,6 @@ fn acoustic_source(s: &State, on: bool) -> String {
         None | Some("" | "none") => format!("None now. When it is on: {wanted}"),
         Some("external") => "External test injection".into(),
         Some(dev) => dev.into(),
-    }
-}
-
-fn acoustic_profile_note(live: Option<&crate::model::Acoustic>) -> String {
-    match live.map(|a| &a.profile_sounds) {
-        Some(sounds) if !sounds.is_empty() => {
-            let names: Vec<String> = sounds.iter().map(|n| human_sound_name(n)).collect();
-            format!("Calibrated: {} · Add more via `holos acoustic train <name>`", names.join(", "))
-        }
-        _ => "Using built-in detectors · Personalize with `holos acoustic train click`".into(),
     }
 }
 
@@ -493,9 +614,14 @@ fn acoustic_triggers_list(s: &State) -> El {
     ]);
     let dbl_cur = words("double_click").and_then(|w| match w.as_slice() {
         [] => Some("off".to_owned()),
-        ["hyprctl", "dispatch", "workspace", "m+1"] => Some("next".to_owned()),
-        ["hyprctl", "dispatch", "workspace", "previous_per_monitor"] => Some("former".to_owned()),
-        ["hyprctl", "dispatch", "workspace", "m-1"] => Some("prev".to_owned()),
+        ["hyprctl", "dispatch", "workspace", "m+1"]
+        | ["hyprctl", "dispatch", "hl.dsp.focus({ workspace = \"m+1\" })"] => Some("next".to_owned()),
+        ["hyprctl", "dispatch", "workspace", "previous_per_monitor"]
+        | ["hyprctl", "dispatch", "hl.dsp.focus({ workspace = \"previous_per_monitor\" })"] => {
+            Some("former".to_owned())
+        }
+        ["hyprctl", "dispatch", "workspace", "m-1"]
+        | ["hyprctl", "dispatch", "hl.dsp.focus({ workspace = \"m-1\" })"] => Some("prev".to_owned()),
         _ => None,
     });
 
@@ -509,7 +635,10 @@ fn acoustic_triggers_list(s: &State) -> El {
         [] => Some("off".to_owned()),
         ["omarchy-shell", "-q", "media", "pause"] => Some("pause".to_owned()),
         ["omarchy-shell", "-q", "media", "playPause"] => Some("play_pause".to_owned()),
-        ["hyprctl", "dispatch", "togglespecialworkspace", "scratchpad"] => Some("scratchpad".to_owned()),
+        ["hyprctl", "dispatch", "togglespecialworkspace", "scratchpad"]
+        | ["hyprctl", "dispatch", "hl.dsp.workspace.toggle_special(\"scratchpad\")"] => {
+            Some("scratchpad".to_owned())
+        }
         _ => None,
     });
 

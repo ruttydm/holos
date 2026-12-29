@@ -10,7 +10,7 @@ Full speech-to-text (Whisper / Superwhisper / Monologue) adds ~300–1000 ms of 
 
 | Sound | Physical Cue | DSP Classification Latency | Default Desktop Action | Spatial Mode (`holos.sock` ready) |
 | --- | --- | --- | --- | --- |
-| **Double Tongue Click** (`double_click`) | Crisp `"tck-tck"` (`70–280 ms` apart, spectrally matched) | ~25–35 ms from 2nd click | **Next workspace** (`hyprctl dispatch workspace m+1`, same as `SUPER+TAB`; **Former workspace** `previous_per_monitor` selectable in panel) | Toggle / reset view |
+| **Double Tongue Click** (`double_click`) | Crisp `"tck-tck"` (`70–450 ms` apart, spectrally matched) | ~25–35 ms from 2nd click | **Next workspace** (`hyprctl dispatch 'hl.dsp.focus({ workspace = "m+1" })'`, with automatic classic Hyprland fallback; **Former** / **Previous** selectable in Rune) | Toggle / reset view |
 | **Lip Pop** (`pop`) | Bilabial `"pop"` (`450–1800 Hz` resonance) | ~30–40 ms | **Pause media** (`omarchy-shell -q media pause` — pause-only by default so accidental triggers can't start loud audio; `playPause` / `scratchpad` selectable in panel) | Undo / step back |
 | **Single Tongue Click** (`click`) | Crisp `"tck"` (`1.8–6 kHz` impulse) | ~25–35 ms | **Unbound by default** *(mouse & keyboard stay primary; reduces accidental triggers)* | Proposed reticle/hand-target confirm |
 | **Soft Hiss Hold** (`hiss`) | Sustained `"tss"` / `"shh"` (`≥ 80 ms`) | ~80 ms onset | **Unbound by default** *(optional hold actions in `config.toml`)* | Proposed continuous clutch (orbit/pan) |
@@ -35,9 +35,9 @@ Full speech-to-text (Whisper / Superwhisper / Monologue) adds ~300–1000 ms of 
 1. **Adaptive Noise Floor (`NoiseFloor`):** tracks steady room/fan/HVAC noise smoothly, freezes during short clicks, and automatically recovers if ambient noise jumps permanently (e.g., laptop fans spinning up).
 2. **Keyboard Typing Guard (`acoustic.typing_guard = true`):** rejects laptop-chassis low-frequency thuds (`< 500 Hz` thock) and rapid multi-impulse typing bursts (`≥ 3` impulses within `650 ms`), plus checks spectral self-consistency between the two clicks of a `double_click`.
 3. **Speech & Cough Guard (`acoustic.speech_guard = true`):** suppresses trailing plosives briefly after long (> 95 ms) unclassified speech/cough bursts and pauses hold onset while active.
-4. **Negative-Class Personal Calibration (`holos acoustic train keyboard`):** record 10–15 samples of your exact laptop switches, trackpad clicks, or desk taps as an explicit reject class — compared independently with k-NN + margin rejection against your positive classes.
+4. **Negative-Class Personal Calibration (`holos acoustic train keyboard` or in Rune → Acoustic → Calibration):** record 10–12 samples of your exact laptop switches, trackpad clicks, or desk taps as an explicit reject class — compared independently with k-NN + margin rejection against your positive classes.
 
-*(Real-world laptop acoustics vary by room, speakers, and desk — run `holos acoustic test` while typing, talking, and playing audio first, and personalize with `holos acoustic train click` + `holos acoustic train keyboard` before relying on desktop shortcuts daily.)*
+*(Real-world laptop acoustics vary by room, speakers, and desk — open the **Acoustic** tab in Rune (`holos-panel --tab acoustic`) to calibrate **Tongue click**, **Lip pop**, **Keyboard noise (reject)**, and **Soft hiss** directly in-app with live VU feedback and per-sound consistency scores.)*
 
 ---
 

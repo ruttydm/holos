@@ -18,7 +18,9 @@ pub mod train;
 use crate::acoustic::capture::{AudioCapture, cancel_subprocess_capture};
 use crate::acoustic::dsp::HOP_SAMPLES;
 use crate::acoustic::engine::{AcousticEngine, AcousticEvent};
-use crate::acoustic::profile::AcousticProfile;
+use crate::acoustic::profile::{
+    AcousticProfile, SoundSignature, TrainedSoundClass, is_negative_class, sanitize_sound_name,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::process::Stdio;
@@ -91,8 +93,7 @@ impl Default for DesktopAcousticBindings {
             double_click: vec![
                 "hyprctl".into(),
                 "dispatch".into(),
-                "workspace".into(),
-                "m+1".into(),
+                "hl.dsp.focus({ workspace = \"m+1\" })".into(),
             ],
             pop: vec![
                 "omarchy-shell".into(),
@@ -154,7 +155,7 @@ impl Default for AcousticConfig {
             min_db: -48.0,
             confidence_threshold: 0.62,
             cooldown_ms: 160,
-            double_click_window_ms: 280,
+            double_click_window_ms: 450,
             double_click_defer_single: false,
             hold_onset_ms: 80,
             hold_release_ms: 65,
@@ -173,6 +174,48 @@ pub struct AcousticTrigger {
     pub confidence: f32,
     pub latency_ms: u32,
     pub ts_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+}
+
+/// Compact metadata for one calibrated sound class (no raw audio is ever kept).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileClassInfo {
+    pub name: String,
+    pub negative: bool,
+    pub sustained: bool,
+    pub sample_count: usize,
+    pub consistency_pct: u32,
+}
+
+/// Live progress of an in-app calibration session hosted by `holosd`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationStatus {
+    pub sound: String,
+    pub negative: bool,
+    pub sustained: bool,
+    /// `"warmup"` | `"recording"` | `"done"` | `"error"`
+    pub stage: String,
+    pub collected: usize,
+    pub target: usize,
+    pub consistency_pct: u32,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_sample: Option<String>,
+}
+
+pub fn profile_classes_info(profile: &AcousticProfile) -> Vec<ProfileClassInfo> {
+    profile
+        .classes
+        .values()
+        .map(|c| ProfileClassInfo {
+            name: c.name.clone(),
+            negative: c.negative,
+            sustained: c.sustained,
+            sample_count: c.samples.len(),
+            consistency_pct: (c.consistency_score() * 100.0).round() as u32,
+        })
+        .collect()
 }
 
 /// Live acoustic state published inside every `holos.sock` v2 `"type": "state"` message.
@@ -186,6 +229,10 @@ pub struct AcousticSnapshot {
     pub noise_floor_db: f32,
     pub level_db: f32,
     pub profile_sounds: Vec<String>,
+    #[serde(default)]
+    pub profile_classes: Vec<ProfileClassInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<CalibrationStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_trigger: Option<AcousticTrigger>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -208,11 +255,25 @@ impl AcousticSnapshot {
             noise_floor_db: -65.0,
             level_db: -96.0,
             profile_sounds,
+            profile_classes: Vec::new(),
+            calibration: None,
             last_trigger: None,
             active_hold: None,
             hold_duration_ms: 0,
             suppressed_reason: None,
             error: None,
+        }
+    }
+
+    pub fn disabled_from_profile(
+        mode: AcousticMode,
+        profile: &AcousticProfile,
+        calibration: Option<CalibrationStatus>,
+    ) -> Self {
+        Self {
+            profile_classes: profile_classes_info(profile),
+            calibration,
+            ..Self::disabled(mode, profile.positive_sound_names())
         }
     }
 }
@@ -261,6 +322,57 @@ pub struct AcousticUpdate {
     pub immediate: bool,
 }
 
+#[derive(Debug, Clone)]
+struct CalibrationSpec {
+    sound: String,
+    negative: bool,
+    sustained: bool,
+    target: usize,
+    append: bool,
+}
+
+struct ActiveCal {
+    spec: CalibrationSpec,
+    warmup_hops_left: usize,
+    collected: Vec<SoundSignature>,
+    last_sample_at: Instant,
+    started_at: Instant,
+}
+
+fn calibration_instruction(spec: &CalibrationSpec, remaining: usize) -> String {
+    let left = if remaining == 1 {
+        "1 left".to_string()
+    } else {
+        format!("{remaining} left")
+    };
+    match spec.sound.as_str() {
+        "click" => format!("Make a crisp tongue click (tck) — {left}"),
+        "pop" => format!("Make a clean lip pop — {left}"),
+        "keyboard" | "typing" | "keys" | "noise" => {
+            format!("Type normally on your keyboard — {left}")
+        }
+        "hiss" => format!("Make a brief soft hiss (~150 ms) — {left}"),
+        "whistle" => format!("Make a brief soft whistle (~150 ms) — {left}"),
+        _ if spec.negative => format!("Make `{}` noise to reject — {left}", spec.sound),
+        _ if spec.sustained => format!("Hold `{}` briefly (~150 ms) — {left}", spec.sound),
+        _ => format!("Make `{}` clearly — {left}", spec.sound),
+    }
+}
+
+fn temp_consistency_pct(samples: &[SoundSignature]) -> u32 {
+    if samples.len() < 2 {
+        return 100;
+    }
+    let tmp = TrainedSoundClass {
+        name: String::new(),
+        negative: false,
+        sustained: false,
+        samples: samples.to_vec(),
+        updated_unix_ms: 0,
+    };
+    (tmp.consistency_score() * 100.0).round() as u32
+}
+
 enum CaptureWorkerMsg {
     Ready {
         epoch: u64,
@@ -280,6 +392,21 @@ enum CaptureWorkerMsg {
         level_db: f32,
         noise_floor_db: f32,
     },
+    CalibrationUpdate {
+        epoch: u64,
+        status: CalibrationStatus,
+        level_db: f32,
+        noise_floor_db: f32,
+    },
+    CalibrationDone {
+        epoch: u64,
+        status: CalibrationStatus,
+        profile_sounds: Vec<String>,
+        profile_classes: Vec<ProfileClassInfo>,
+    },
+    CalibrationCancelled {
+        epoch: u64,
+    },
     Error {
         epoch: u64,
         error: String,
@@ -292,6 +419,8 @@ enum CaptureWorkerMsg {
 enum WorkerControl {
     Config(AcousticConfig),
     Profile(AcousticProfile),
+    StartCalibration(CalibrationSpec),
+    CancelCalibration,
 }
 
 struct WorkerHandle {
@@ -303,7 +432,8 @@ struct WorkerHandle {
 }
 
 /// Manages microphone capture thread lifecycle, generation-fenced messages, clean hold release,
-/// live DSP config/profile hot-reload, deterministic `inject_acoustic`, and Desktop dispatch.
+/// live DSP config/profile hot-reload, daemon-hosted calibration, deterministic `inject_acoustic`,
+/// and Desktop dispatch.
 pub struct AcousticManager {
     cfg: Mutex<AcousticConfig>,
     /// Last `(enabled, mode)` known on disk (`config.toml`), synchronized on `--save` so unrelated
@@ -312,6 +442,10 @@ pub struct AcousticManager {
     snapshot: Mutex<AcousticSnapshot>,
     /// Sound currently holding a dispatched Desktop hold action (guaranteed to release on stop/mode switch/error).
     dispatched_hold: Mutex<Option<String>>,
+    /// True while a guided in-app calibration session is active on the worker.
+    calibrating: AtomicBool,
+    /// True when calibration temporarily opened the mic while `cfg.enabled == false` (must close on finish/cancel).
+    cal_owns_capture: Mutex<bool>,
     generation: AtomicU64,
     worker: Mutex<Option<WorkerHandle>>,
     msg_tx: mpsc::Sender<CaptureWorkerMsg>,
@@ -323,8 +457,8 @@ impl AcousticManager {
         let (msg_tx, msg_rx) = mpsc::channel(64);
         let (out_tx, update_rx) = mpsc::channel(64);
 
-        let profile_sounds = AcousticProfile::load_default().positive_sound_names();
-        let initial = AcousticSnapshot::disabled(cfg.mode, profile_sounds);
+        let prof = AcousticProfile::load_default();
+        let initial = AcousticSnapshot::disabled_from_profile(cfg.mode, &prof, None);
         let disk_init = (cfg.enabled, cfg.mode);
 
         let mgr = Arc::new(Self {
@@ -332,6 +466,8 @@ impl AcousticManager {
             disk_state: Mutex::new(disk_init),
             snapshot: Mutex::new(initial),
             dispatched_hold: Mutex::new(None),
+            calibrating: AtomicBool::new(false),
+            cal_owns_capture: Mutex::new(false),
             generation: AtomicU64::new(0),
             worker: Mutex::new(None),
             msg_tx,
@@ -389,35 +525,57 @@ impl AcousticManager {
 
         let fresh_profile = AcousticProfile::load_default();
         let profile_sounds = fresh_profile.positive_sound_names();
+        let profile_classes = profile_classes_info(&fresh_profile);
         let worker_alive = self.worker.lock().await.is_some();
         let device_changed = prev_device != next.device;
+        let calibrating = self.calibrating.load(Ordering::SeqCst);
 
         if next.enabled && (!prev_enabled || !worker_alive || device_changed) {
-            self.start_capture(next.clone(), fresh_profile).await;
-        } else if !next.enabled && (prev_enabled || worker_alive) {
+            if calibrating && !device_changed && worker_alive {
+                // Mic was already open for calibration; promote ownership to normal live mode.
+                *self.cal_owns_capture.lock().await = false;
+                let guard = self.worker.lock().await;
+                if let Some(ref w) = *guard {
+                    let _ = w.ctrl_tx.send(WorkerControl::Config(next.clone()));
+                    let _ = w.ctrl_tx.send(WorkerControl::Profile(fresh_profile.clone()));
+                }
+                let mut snap = self.snapshot.lock().await;
+                snap.enabled = true;
+                snap.mode = next.mode;
+                snap.profile_sounds = profile_sounds;
+                snap.profile_classes = profile_classes;
+            } else {
+                self.start_capture(next.clone(), fresh_profile, None).await;
+            }
+        } else if !next.enabled && (prev_enabled || (worker_alive && !calibrating)) {
+            // Explicit mic OFF always wins and cancels any running calibration too.
             self.stop_capture().await;
-        } else if next.enabled {
+        } else if next.enabled || calibrating {
             // Live hot-update of thresholds, guards, and newly trained profile without restarting stream!
             let sent_ok = {
                 let guard = self.worker.lock().await;
                 if let Some(ref w) = *guard {
                     w.ctrl_tx.send(WorkerControl::Config(next.clone())).is_ok()
-                        && w.ctrl_tx.send(WorkerControl::Profile(fresh_profile.clone())).is_ok()
+                        && w.ctrl_tx
+                            .send(WorkerControl::Profile(fresh_profile.clone()))
+                            .is_ok()
                 } else {
                     false
                 }
             };
-            if !sent_ok {
+            if !sent_ok && next.enabled {
                 // Worker exited unexpectedly; restart cleanly.
-                self.start_capture(next.clone(), fresh_profile).await;
+                self.start_capture(next.clone(), fresh_profile, None).await;
             } else {
                 let mut snap = self.snapshot.lock().await;
                 snap.mode = next.mode;
                 snap.profile_sounds = profile_sounds;
+                snap.profile_classes = profile_classes;
             }
         } else {
             let mut snap = self.snapshot.lock().await;
-            *snap = AcousticSnapshot::disabled(next.mode, profile_sounds);
+            let keep_cal = snap.calibration.clone().filter(|c| c.stage == "done");
+            *snap = AcousticSnapshot::disabled_from_profile(next.mode, &fresh_profile, keep_cal);
         }
         self.snapshot().await
     }
@@ -481,10 +639,137 @@ impl AcousticManager {
             .await
     }
 
+    /// Start daemon-hosted guided calibration for one sound class (`click`, `pop`, `keyboard`,
+    /// `hiss`, or custom). Suppresses all desktop bindings while recording, and automatically
+    /// closes the mic afterward if it was OFF before calibration started.
+    pub async fn start_calibration(
+        &self,
+        sound_raw: String,
+        samples: Option<usize>,
+        sustained_override: Option<bool>,
+        append: bool,
+    ) -> AcousticSnapshot {
+        let sound = sanitize_sound_name(&sound_raw);
+        if sound.is_empty() {
+            let mut snap = self.snapshot.lock().await;
+            snap.calibration = Some(CalibrationStatus {
+                sound: sound_raw,
+                negative: false,
+                sustained: false,
+                stage: "error".into(),
+                collected: 0,
+                target: 0,
+                consistency_pct: 0,
+                message: "Sound name must contain at least one letter or digit".into(),
+                last_sample: None,
+            });
+            return snap.clone();
+        }
+
+        let negative = is_negative_class(&sound);
+        let sustained = sustained_override
+            .unwrap_or_else(|| matches!(sound.as_str(), "hiss" | "whistle" | "hum" | "shh" | "tss"));
+        let default_target = if negative {
+            12
+        } else if sustained {
+            8
+        } else {
+            10
+        };
+        let target = samples.unwrap_or(default_target).clamp(3, 40);
+
+        let spec = CalibrationSpec {
+            sound: sound.clone(),
+            negative,
+            sustained,
+            target,
+            append,
+        };
+
+        self.release_dispatched_hold().await;
+        self.calibrating.store(true, Ordering::SeqCst);
+
+        let warmup_status = CalibrationStatus {
+            sound,
+            negative,
+            sustained,
+            stage: "warmup".into(),
+            collected: 0,
+            target,
+            consistency_pct: 100,
+            message: "Stay quiet for 1 s to measure room noise…".into(),
+            last_sample: None,
+        };
+
+        // If capture worker is already alive, switch it directly into calibration mode without
+        // reopening PipeWire.
+        let sent_live = {
+            let guard = self.worker.lock().await;
+            if let Some(ref w) = *guard {
+                w.ctrl_tx
+                    .send(WorkerControl::StartCalibration(spec.clone()))
+                    .is_ok()
+            } else {
+                false
+            }
+        };
+
+        if sent_live {
+            let mut snap = self.snapshot.lock().await;
+            snap.calibration = Some(warmup_status);
+            snap.active_hold = None;
+            snap.hold_duration_ms = 0;
+            snap.suppressed_reason = None;
+            return snap.clone();
+        }
+
+        // Otherwise open capture temporarily; mark ownership so finishing/cancelling closes the mic.
+        let cfg = self.cfg.lock().await.clone();
+        *self.cal_owns_capture.lock().await = !cfg.enabled;
+        let fresh_profile = AcousticProfile::load_default();
+        self.start_capture(cfg, fresh_profile, Some(spec)).await;
+        {
+            let mut snap = self.snapshot.lock().await;
+            snap.calibration = Some(warmup_status);
+        }
+        self.snapshot().await
+    }
+
+    /// Cancel an active daemon-hosted calibration session and close the mic if calibration opened it.
+    pub async fn cancel_calibration(&self) -> AcousticSnapshot {
+        self.calibrating.store(false, Ordering::SeqCst);
+        let owns = {
+            let mut g = self.cal_owns_capture.lock().await;
+            let was = *g;
+            *g = false;
+            was
+        };
+        let cfg_enabled = self.cfg.lock().await.enabled;
+        if owns && !cfg_enabled {
+            self.stop_capture_with_cal(None).await;
+            return self.snapshot().await;
+        }
+        {
+            let guard = self.worker.lock().await;
+            if let Some(ref w) = *guard {
+                let _ = w.ctrl_tx.send(WorkerControl::CancelCalibration);
+            }
+        }
+        let mut snap = self.snapshot.lock().await;
+        snap.calibration = None;
+        snap.clone()
+    }
+
     /// Stop capture, release any active desktop hold, unblock any capture subprocess, and join
     /// the capture worker thread so the PipeWire stream is genuinely closed before returning.
     pub async fn stop_capture(&self) {
+        self.stop_capture_with_cal(None).await;
+    }
+
+    async fn stop_capture_with_cal(&self, keep_calibration: Option<CalibrationStatus>) {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.calibrating.store(false, Ordering::SeqCst);
+        *self.cal_owns_capture.lock().await = false;
         self.release_dispatched_hold().await;
 
         let handle = self.worker.lock().await.take();
@@ -504,8 +789,9 @@ impl AcousticManager {
         }
 
         let mode = self.cfg.lock().await.mode;
-        let sounds = AcousticProfile::load_default().positive_sound_names();
-        *self.snapshot.lock().await = AcousticSnapshot::disabled(mode, sounds);
+        let prof = AcousticProfile::load_default();
+        *self.snapshot.lock().await =
+            AcousticSnapshot::disabled_from_profile(mode, &prof, keep_calibration);
     }
 
     async fn release_dispatched_hold(&self) {
@@ -533,22 +819,49 @@ impl AcousticManager {
             .await;
     }
 
-    async fn start_capture(&self, cfg: AcousticConfig, profile: AcousticProfile) {
-        self.stop_capture().await;
+    async fn stop_existing_worker(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.release_dispatched_hold().await;
+
+        let handle = self.worker.lock().await.take();
+        if let Some(mut w) = handle {
+            w.stop.store(true, Ordering::SeqCst);
+            cancel_subprocess_capture(&w.child_pid);
+            if let Some(join) = w.join.take() {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(400),
+                    tokio::task::spawn_blocking(move || {
+                        let _ = join.join();
+                    }),
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn start_capture(
+        &self,
+        cfg: AcousticConfig,
+        profile: AcousticProfile,
+        initial_cal: Option<CalibrationSpec>,
+    ) {
+        self.stop_existing_worker().await;
         let epoch = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let profile_sounds = profile.positive_sound_names();
+        let profile_classes = profile_classes_info(&profile);
         let stop = Arc::new(AtomicBool::new(false));
         let child_pid = Arc::new(AtomicI32::new(0));
         let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel::<WorkerControl>();
 
         {
             let mut snap = self.snapshot.lock().await;
-            snap.enabled = true;
+            snap.enabled = cfg.enabled;
             snap.active = false; // Becomes true only once AudioCapture::open succeeds (`Ready`).
             snap.mode = cfg.mode;
             snap.source = cfg.device.clone();
             snap.listening = false;
-            snap.profile_sounds = profile_sounds.clone();
+            snap.profile_sounds = profile_sounds;
+            snap.profile_classes = profile_classes;
             snap.active_hold = None;
             snap.hold_duration_ms = 0;
             snap.suppressed_reason = None;
@@ -569,20 +882,81 @@ impl AcousticManager {
                         return;
                     }
                 };
+                let source_label = cap.source_label.clone();
                 let _ = tx.blocking_send(CaptureWorkerMsg::Ready {
                     epoch,
                     source: format!("{} ({})", cap.source_label, cap.backend_name),
                 });
 
+                let mut normal_cfg = cfg.clone();
                 let mut engine = AcousticEngine::new(cfg, profile);
+                let mut active_cal: Option<ActiveCal> = None;
+
+                let enter_calibration = |spec: CalibrationSpec,
+                                         normal_cfg: &AcousticConfig,
+                                         engine: &mut AcousticEngine,
+                                         tx: &mpsc::Sender<CaptureWorkerMsg>|
+                 -> ActiveCal {
+                    let mut train_cfg = normal_cfg.clone();
+                    train_cfg.vad_snr_db = train_cfg.vad_snr_db.min(10.0);
+                    engine.update_config(train_cfg);
+                    engine.set_training_mode_kind(true, spec.sustained);
+                    let status = CalibrationStatus {
+                        sound: spec.sound.clone(),
+                        negative: spec.negative,
+                        sustained: spec.sustained,
+                        stage: "warmup".into(),
+                        collected: 0,
+                        target: spec.target,
+                        consistency_pct: 100,
+                        message: "Stay quiet for 1 s to measure room noise…".into(),
+                        last_sample: None,
+                    };
+                    let _ = tx.blocking_send(CaptureWorkerMsg::CalibrationUpdate {
+                        epoch,
+                        status,
+                        level_db: -96.0,
+                        noise_floor_db: engine.noise_floor_db(),
+                    });
+                    ActiveCal {
+                        spec,
+                        warmup_hops_left: 100, // 1.0 s at 10 ms/hop
+                        collected: Vec::new(),
+                        last_sample_at: Instant::now() - Duration::from_secs(1),
+                        started_at: Instant::now(),
+                    }
+                };
+
+                if let Some(spec) = initial_cal {
+                    active_cal = Some(enter_calibration(spec, &normal_cfg, &mut engine, &tx));
+                }
+
                 let mut hop = [0.0f32; HOP_SAMPLES];
                 let mut last_telemetry = Instant::now() - Duration::from_secs(1);
 
                 while !stop_bg.load(Ordering::Relaxed) {
                     while let Ok(ctrl) = ctrl_rx.try_recv() {
                         match ctrl {
-                            WorkerControl::Config(c) => engine.update_config(c),
+                            WorkerControl::Config(c) => {
+                                normal_cfg = c.clone();
+                                if active_cal.is_none() {
+                                    engine.update_config(c);
+                                }
+                            }
                             WorkerControl::Profile(p) => engine.update_profile(p),
+                            WorkerControl::StartCalibration(spec) => {
+                                active_cal =
+                                    Some(enter_calibration(spec, &normal_cfg, &mut engine, &tx));
+                            }
+                            WorkerControl::CancelCalibration => {
+                                if active_cal.take().is_some() {
+                                    engine.set_training_mode_kind(false, false);
+                                    engine.update_config(normal_cfg.clone());
+                                    let _ = tx.blocking_send(
+                                        CaptureWorkerMsg::CalibrationCancelled { epoch },
+                                    );
+                                }
+                            }
                         }
                     }
 
@@ -596,7 +970,216 @@ impl AcousticManager {
                     let ts_ms = crate::ipc::now_unix_ms();
                     let step = engine.process_hop(&hop, ts_ms);
 
-                    // Reliable delivery for triggers & hold start/end (never dropped!).
+                    if let Some(cal) = active_cal.as_mut() {
+                        // Safety cap: never leave an unattended calibration open for > 90 s.
+                        if cal.started_at.elapsed() > Duration::from_secs(90) {
+                            active_cal = None;
+                            engine.set_training_mode_kind(false, false);
+                            engine.update_config(normal_cfg.clone());
+                            let _ =
+                                tx.blocking_send(CaptureWorkerMsg::CalibrationCancelled { epoch });
+                            continue;
+                        }
+
+                        if cal.warmup_hops_left > 0 {
+                            cal.warmup_hops_left -= 1;
+                            if cal.warmup_hops_left == 0 {
+                                let status = CalibrationStatus {
+                                    sound: cal.spec.sound.clone(),
+                                    negative: cal.spec.negative,
+                                    sustained: cal.spec.sustained,
+                                    stage: "recording".into(),
+                                    collected: 0,
+                                    target: cal.spec.target,
+                                    consistency_pct: 100,
+                                    message: calibration_instruction(&cal.spec, cal.spec.target),
+                                    last_sample: None,
+                                };
+                                let _ = tx.blocking_send(CaptureWorkerMsg::CalibrationUpdate {
+                                    epoch,
+                                    status,
+                                    level_db: (step.level_db * 10.0).round() / 10.0,
+                                    noise_floor_db: (step.noise_floor_db * 10.0).round() / 10.0,
+                                });
+                            }
+                        } else if let Some(sig) = step.captured_signature {
+                            let min_gap = if cal.spec.negative {
+                                Duration::from_millis(140)
+                            } else {
+                                Duration::from_millis(260)
+                            };
+                            if cal.last_sample_at.elapsed() >= min_gap
+                                && sig.duration_ms >= 10
+                                && sig.peak_snr_db >= 8.0
+                            {
+                                cal.last_sample_at = Instant::now();
+                                let skip_note = if sig.max_peak >= 0.985 {
+                                    Some("Skipped — too loud (clipped), try slightly softer".into())
+                                } else if !cal.spec.sustained
+                                    && !cal.spec.negative
+                                    && sig.duration_ms > 120
+                                {
+                                    Some(format!(
+                                        "Skipped — too long ({} ms), keep it crisp",
+                                        sig.duration_ms
+                                    ))
+                                } else if cal.spec.sustained && sig.duration_ms < 60 {
+                                    Some(format!(
+                                        "Skipped — too short ({} ms), hold ~150 ms",
+                                        sig.duration_ms
+                                    ))
+                                } else {
+                                    None
+                                };
+
+                                if let Some(note) = skip_note {
+                                    let remaining = cal.spec.target.saturating_sub(cal.collected.len());
+                                    let status = CalibrationStatus {
+                                        sound: cal.spec.sound.clone(),
+                                        negative: cal.spec.negative,
+                                        sustained: cal.spec.sustained,
+                                        stage: "recording".into(),
+                                        collected: cal.collected.len(),
+                                        target: cal.spec.target,
+                                        consistency_pct: temp_consistency_pct(&cal.collected),
+                                        message: calibration_instruction(&cal.spec, remaining),
+                                        last_sample: Some(note),
+                                    };
+                                    let _ = tx.blocking_send(CaptureWorkerMsg::CalibrationUpdate {
+                                        epoch,
+                                        status,
+                                        level_db: (step.level_db * 10.0).round() / 10.0,
+                                        noise_floor_db: (step.noise_floor_db * 10.0).round() / 10.0,
+                                    });
+                                } else {
+                                    cal.collected.push(sig.clone());
+                                    let got = cal.collected.len();
+                                    let consistency = temp_consistency_pct(&cal.collected);
+                                    let sample_note = format!(
+                                        "#{got}/{} · {} ms · {:.0} Hz · +{:.0} dB",
+                                        cal.spec.target,
+                                        sig.duration_ms,
+                                        sig.centroid_hz,
+                                        sig.peak_snr_db
+                                    );
+
+                                    if got >= cal.spec.target {
+                                        let finished = active_cal.take().unwrap();
+                                        let path = AcousticProfile::default_path();
+                                        let save_res = (|| -> Result<(AcousticProfile, u32, String), String> {
+                                            let mut prof = AcousticProfile::load(&path)?;
+                                            let canonical = prof.upsert_samples(
+                                                &finished.spec.sound,
+                                                finished.spec.sustained,
+                                                finished.collected,
+                                                finished.spec.append,
+                                                Some(source_label.clone()),
+                                                ts_ms,
+                                            )?;
+                                            prof.save(&path)?;
+                                            let pct = prof
+                                                .classes
+                                                .get(&canonical)
+                                                .map(|c| (c.consistency_score() * 100.0).round() as u32)
+                                                .unwrap_or(consistency);
+                                            Ok((prof, pct, canonical))
+                                        })();
+
+                                        engine.set_training_mode_kind(false, false);
+                                        engine.update_config(normal_cfg.clone());
+
+                                        match save_res {
+                                            Ok((prof, pct, canonical)) => {
+                                                let profile_sounds = prof.positive_sound_names();
+                                                let profile_classes = profile_classes_info(&prof);
+                                                engine.update_profile(prof);
+                                                let status = CalibrationStatus {
+                                                    sound: canonical,
+                                                    negative: finished.spec.negative,
+                                                    sustained: finished.spec.sustained,
+                                                    stage: "done".into(),
+                                                    collected: got,
+                                                    target: finished.spec.target,
+                                                    consistency_pct: pct,
+                                                    message: format!(
+                                                        "Saved {got} samples ({pct}% consistency)"
+                                                    ),
+                                                    last_sample: Some(sample_note),
+                                                };
+                                                let _ = tx.blocking_send(
+                                                    CaptureWorkerMsg::CalibrationDone {
+                                                        epoch,
+                                                        status,
+                                                        profile_sounds,
+                                                        profile_classes,
+                                                    },
+                                                );
+                                            }
+                                            Err(err) => {
+                                                let status = CalibrationStatus {
+                                                    sound: finished.spec.sound,
+                                                    negative: finished.spec.negative,
+                                                    sustained: finished.spec.sustained,
+                                                    stage: "error".into(),
+                                                    collected: got,
+                                                    target: finished.spec.target,
+                                                    consistency_pct: consistency,
+                                                    message: err,
+                                                    last_sample: Some(sample_note),
+                                                };
+                                                let _ = tx.blocking_send(
+                                                    CaptureWorkerMsg::CalibrationDone {
+                                                        epoch,
+                                                        status,
+                                                        profile_sounds: Vec::new(),
+                                                        profile_classes: Vec::new(),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        let remaining = cal.spec.target.saturating_sub(got);
+                                        let status = CalibrationStatus {
+                                            sound: cal.spec.sound.clone(),
+                                            negative: cal.spec.negative,
+                                            sustained: cal.spec.sustained,
+                                            stage: "recording".into(),
+                                            collected: got,
+                                            target: cal.spec.target,
+                                            consistency_pct: consistency,
+                                            message: calibration_instruction(&cal.spec, remaining),
+                                            last_sample: Some(sample_note),
+                                        };
+                                        let _ = tx.blocking_send(
+                                            CaptureWorkerMsg::CalibrationUpdate {
+                                                epoch,
+                                                status,
+                                                level_db: (step.level_db * 10.0).round() / 10.0,
+                                                noise_floor_db: (step.noise_floor_db * 10.0).round()
+                                                    / 10.0,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        // Smooth 20 Hz VU meter while calibrating.
+                        if last_telemetry.elapsed() >= Duration::from_millis(50) {
+                            last_telemetry = Instant::now();
+                            let _ = tx.try_send(CaptureWorkerMsg::Telemetry {
+                                epoch,
+                                level_db: (step.level_db * 10.0).round() / 10.0,
+                                noise_floor_db: (step.noise_floor_db * 10.0).round() / 10.0,
+                                active_hold: None,
+                                hold_duration_ms: 0,
+                                suppressed_reason: None,
+                            });
+                        }
+                        continue;
+                    }
+
+                    // Normal live mode: reliable delivery for triggers & hold start/end (never dropped!).
                     for evt in step.events {
                         let _ = tx.blocking_send(CaptureWorkerMsg::Event {
                             epoch,
@@ -639,8 +1222,9 @@ impl AcousticManager {
             }
             Err(e) => {
                 let err = format!("Failed to spawn acoustic worker thread: {e}");
+                self.calibrating.store(false, Ordering::SeqCst);
+                *self.cal_owns_capture.lock().await = false;
                 let mut snap = self.snapshot.lock().await;
-                snap.enabled = true;
                 snap.active = false;
                 snap.listening = false;
                 snap.error = Some(err);
@@ -653,7 +1237,9 @@ impl AcousticManager {
             let current_epoch = self.generation.load(Ordering::SeqCst);
             match msg {
                 CaptureWorkerMsg::Ready { epoch, source } => {
-                    if epoch != current_epoch || !self.cfg.lock().await.enabled {
+                    let live_allowed =
+                        self.cfg.lock().await.enabled || self.calibrating.load(Ordering::SeqCst);
+                    if epoch != current_epoch || !live_allowed {
                         continue;
                     }
                     let snap = {
@@ -682,7 +1268,9 @@ impl AcousticManager {
                     hold_duration_ms,
                     suppressed_reason,
                 } => {
-                    if epoch != current_epoch || !self.cfg.lock().await.enabled {
+                    let live_allowed =
+                        self.cfg.lock().await.enabled || self.calibrating.load(Ordering::SeqCst);
+                    if epoch != current_epoch || !live_allowed {
                         continue;
                     }
                     let snap = {
@@ -701,13 +1289,112 @@ impl AcousticManager {
                         immediate: false,
                     });
                 }
+                CaptureWorkerMsg::CalibrationUpdate {
+                    epoch,
+                    status,
+                    level_db,
+                    noise_floor_db,
+                } => {
+                    if epoch != current_epoch || !self.calibrating.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    let snap = {
+                        let mut s = self.snapshot.lock().await;
+                        s.level_db = level_db;
+                        s.noise_floor_db = noise_floor_db;
+                        s.calibration = Some(status);
+                        s.clone()
+                    };
+                    let _ = self
+                        .out_tx
+                        .send(AcousticUpdate {
+                            snapshot: snap,
+                            triggered_label: None,
+                            action_ran: None,
+                            immediate: true,
+                        })
+                        .await;
+                }
+                CaptureWorkerMsg::CalibrationDone {
+                    epoch,
+                    status,
+                    profile_sounds,
+                    profile_classes,
+                } => {
+                    if epoch != current_epoch {
+                        continue;
+                    }
+                    self.calibrating.store(false, Ordering::SeqCst);
+                    let owns = {
+                        let mut g = self.cal_owns_capture.lock().await;
+                        let was = *g;
+                        *g = false;
+                        was
+                    };
+                    let cfg_enabled = self.cfg.lock().await.enabled;
+                    let snap = if owns && !cfg_enabled {
+                        // Close temporary capture mic cleanly while showing the saved calibration confirmation!
+                        self.stop_capture_with_cal(Some(status)).await;
+                        self.snapshot().await
+                    } else {
+                        let mut s = self.snapshot.lock().await;
+                        if !profile_classes.is_empty() || status.stage == "done" {
+                            s.profile_sounds = profile_sounds;
+                            s.profile_classes = profile_classes;
+                        }
+                        s.calibration = Some(status);
+                        s.clone()
+                    };
+                    let _ = self
+                        .out_tx
+                        .send(AcousticUpdate {
+                            snapshot: snap,
+                            triggered_label: None,
+                            action_ran: None,
+                            immediate: true,
+                        })
+                        .await;
+                }
+                CaptureWorkerMsg::CalibrationCancelled { epoch } => {
+                    if epoch != current_epoch {
+                        continue;
+                    }
+                    self.calibrating.store(false, Ordering::SeqCst);
+                    let owns = {
+                        let mut g = self.cal_owns_capture.lock().await;
+                        let was = *g;
+                        *g = false;
+                        was
+                    };
+                    let cfg_enabled = self.cfg.lock().await.enabled;
+                    let snap = if owns && !cfg_enabled {
+                        self.stop_capture_with_cal(None).await;
+                        self.snapshot().await
+                    } else {
+                        let mut s = self.snapshot.lock().await;
+                        s.calibration = None;
+                        s.clone()
+                    };
+                    let _ = self
+                        .out_tx
+                        .send(AcousticUpdate {
+                            snapshot: snap,
+                            triggered_label: None,
+                            action_ran: None,
+                            immediate: true,
+                        })
+                        .await;
+                }
                 CaptureWorkerMsg::Event {
                     epoch,
                     event,
                     level_db,
                     noise_floor_db,
                 } => {
-                    if epoch != current_epoch || !self.cfg.lock().await.enabled {
+                    if epoch != current_epoch
+                        || !self.cfg.lock().await.enabled
+                        || self.calibrating.load(Ordering::SeqCst)
+                    {
                         continue;
                     }
                     let upd = self
@@ -720,6 +1407,8 @@ impl AcousticManager {
                         continue;
                     }
                     eprintln!("holos: acoustic capture error: {error}");
+                    self.calibrating.store(false, Ordering::SeqCst);
+                    *self.cal_owns_capture.lock().await = false;
                     self.release_dispatched_hold().await;
                     // Clear dead worker slot so a subsequent ON cleanly restarts capture.
                     let mut w_guard = self.worker.lock().await;
@@ -732,21 +1421,11 @@ impl AcousticManager {
                         let g = self.cfg.lock().await;
                         (g.enabled, g.mode)
                     };
-                    let sounds = AcousticProfile::load_default().positive_sound_names();
+                    let prof = AcousticProfile::load_default();
                     let snap = AcousticSnapshot {
                         enabled,
-                        active: false,
-                        mode,
-                        source: "none".into(),
-                        listening: false,
-                        noise_floor_db: -65.0,
-                        level_db: -96.0,
-                        profile_sounds: sounds,
-                        last_trigger: None,
-                        active_hold: None,
-                        hold_duration_ms: 0,
-                        suppressed_reason: None,
                         error: Some(error),
+                        ..AcousticSnapshot::disabled_from_profile(mode, &prof, None)
                     };
                     *self.snapshot.lock().await = snap.clone();
                     let _ = self
@@ -815,6 +1494,8 @@ impl AcousticManager {
             None
         };
 
+        let action_label = action_ran.as_deref().map(human_action_label_str);
+
         let snap = {
             let mut s = self.snapshot.lock().await;
             s.mode = cfg.mode;
@@ -836,6 +1517,7 @@ impl AcousticManager {
                         confidence: (confidence * 100.0).round() / 100.0,
                         latency_ms,
                         ts_ms,
+                        action: action_label,
                     });
                 }
                 AcousticEvent::HoldStart {
@@ -851,6 +1533,7 @@ impl AcousticManager {
                         confidence: (confidence * 100.0).round() / 100.0,
                         latency_ms,
                         ts_ms,
+                        action: action_label,
                     });
                 }
                 AcousticEvent::HoldEnd {
@@ -865,6 +1548,7 @@ impl AcousticManager {
                         confidence: 1.0,
                         latency_ms: duration_ms.min(u32::MAX as u64) as u32,
                         ts_ms,
+                        action: action_label,
                     });
                 }
             }
@@ -877,6 +1561,84 @@ impl AcousticManager {
             action_ran,
             immediate: true,
         }
+    }
+}
+
+/// Normalize Hyprland dispatcher commands so both Omarchy 4.6 (Hyprland Lua) and classic Hyprland
+/// work out of the box, returning `(primary, optional_fallback)`.
+pub fn normalize_desktop_command(cmd: &[String]) -> (Vec<String>, Option<Vec<String>>) {
+    if cmd.len() >= 3 && cmd[0] == "hyprctl" && cmd[1] == "dispatch" {
+        // Legacy `hyprctl dispatch workspace <target>` -> Lua primary + legacy fallback
+        if cmd[2] == "workspace" && cmd.len() == 4 {
+            let target = cmd[3].trim();
+            let escaped = target.replace('\\', "\\\\").replace('"', "\\\"");
+            let lua = vec![
+                "hyprctl".into(),
+                "dispatch".into(),
+                format!("hl.dsp.focus({{ workspace = \"{escaped}\" }})"),
+            ];
+            return (lua, Some(cmd.to_vec()));
+        }
+        // Legacy `hyprctl dispatch togglespecialworkspace [name]` -> Lua primary + legacy fallback
+        if cmd[2] == "togglespecialworkspace" {
+            let name = cmd.get(3).map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or("scratchpad");
+            let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+            let lua = vec![
+                "hyprctl".into(),
+                "dispatch".into(),
+                format!("hl.dsp.workspace.toggle_special(\"{escaped}\")"),
+            ];
+            return (lua, Some(cmd.to_vec()));
+        }
+        // Lua `hl.dsp.focus({ workspace = "<target>" })` -> Lua primary + classic fallback
+        if cmd.len() == 3 {
+            let expr = cmd[2].trim();
+            if let Some(rest) = expr.strip_prefix("hl.dsp.focus({ workspace = \"") {
+                if let Some(target) = rest.strip_suffix("\" })") {
+                    return (
+                        cmd.to_vec(),
+                        Some(vec![
+                            "hyprctl".into(),
+                            "dispatch".into(),
+                            "workspace".into(),
+                            target.to_string(),
+                        ]),
+                    );
+                }
+            }
+            if let Some(rest) = expr.strip_prefix("hl.dsp.workspace.toggle_special(\"") {
+                if let Some(name) = rest.strip_suffix("\")") {
+                    return (
+                        cmd.to_vec(),
+                        Some(vec![
+                            "hyprctl".into(),
+                            "dispatch".into(),
+                            "togglespecialworkspace".into(),
+                            name.to_string(),
+                        ]),
+                    );
+                }
+            }
+        }
+    }
+    (cmd.to_vec(), None)
+}
+
+fn human_action_label_str(cmd: &str) -> String {
+    if cmd.contains("\"m+1\"") || cmd.ends_with("workspace m+1") {
+        "Next workspace".into()
+    } else if cmd.contains("\"m-1\"") || cmd.ends_with("workspace m-1") {
+        "Previous workspace".into()
+    } else if cmd.contains("previous_per_monitor") {
+        "Former workspace".into()
+    } else if cmd.contains("toggle_special") || cmd.contains("togglespecialworkspace") {
+        "Scratchpad".into()
+    } else if cmd.contains("media playPause") {
+        "Play / Pause".into()
+    } else if cmd.contains("media pause") {
+        "Media pause".into()
+    } else {
+        cmd.split_whitespace().next().unwrap_or(cmd).to_string()
     }
 }
 
@@ -901,20 +1663,52 @@ pub async fn dispatch_desktop_acoustic(
     spawn_detached(cmd).await
 }
 
-async fn spawn_detached(cmd: &[String]) -> Option<String> {
-    let prog = cmd.first()?;
-    let ok = Command::new(prog)
+async fn run_cmd_checked(cmd: &[String]) -> Result<(), String> {
+    let prog = cmd.first().ok_or_else(|| "empty command".to_string())?;
+    let fut = Command::new(prog)
         .args(&cmd[1..])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok();
-    if ok {
-        Some(cmd.join(" "))
-    } else {
-        None
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+    match tokio::time::timeout(Duration::from_secs(3), fut).await {
+        Ok(Ok(out)) if out.status.success() => Ok(()),
+        Ok(Ok(out)) => {
+            let err_txt = String::from_utf8_lossy(&out.stderr);
+            let out_txt = String::from_utf8_lossy(&out.stdout);
+            let detail = if !err_txt.trim().is_empty() {
+                err_txt.trim()
+            } else {
+                out_txt.trim()
+            };
+            Err(format!("exit {:?}: {}", out.status.code(), detail))
+        }
+        Ok(Err(e)) => Err(format!("spawn error: {e}")),
+        Err(_) => Err("timed out after 3 s".into()),
     }
+}
+
+async fn spawn_detached(cmd: &[String]) -> Option<String> {
+    if cmd.is_empty() {
+        return None;
+    }
+    let (primary, fallback) = normalize_desktop_command(cmd);
+    let label = primary.join(" ");
+    let label_bg = label.clone();
+    tokio::spawn(async move {
+        if let Err(err1) = run_cmd_checked(&primary).await {
+            if let Some(fb) = fallback {
+                if let Err(err2) = run_cmd_checked(&fb).await {
+                    eprintln!(
+                        "holos: acoustic action `{label_bg}` failed ({err1}); fallback also failed ({err2})"
+                    );
+                }
+            } else {
+                eprintln!("holos: acoustic action `{label_bg}` failed ({err1})");
+            }
+        }
+    });
+    Some(label)
 }
 
 #[cfg(test)]
@@ -1071,5 +1865,55 @@ mod tests {
         assert_eq!(released.triggered_label.as_deref(), Some("hiss_end"));
         assert_eq!(released.action_ran.as_deref(), Some("true"));
         assert!(mgr.dispatched_hold.lock().await.is_none());
+    }
+
+    #[test]
+    fn normalizes_hyprland_lua_and_legacy_dispatchers_both_ways() {
+        let legacy = vec![
+            "hyprctl".into(),
+            "dispatch".into(),
+            "workspace".into(),
+            "m+1".into(),
+        ];
+        let (primary, fb) = normalize_desktop_command(&legacy);
+        assert_eq!(
+            primary,
+            vec!["hyprctl", "dispatch", "hl.dsp.focus({ workspace = \"m+1\" })"]
+        );
+        assert_eq!(fb, Some(legacy));
+
+        let lua = vec![
+            "hyprctl".into(),
+            "dispatch".into(),
+            "hl.dsp.focus({ workspace = \"previous_per_monitor\" })".into(),
+        ];
+        let (primary2, fb2) = normalize_desktop_command(&lua);
+        assert_eq!(primary2, lua);
+        assert_eq!(
+            fb2,
+            Some(vec![
+                "hyprctl".into(),
+                "dispatch".into(),
+                "workspace".into(),
+                "previous_per_monitor".into()
+            ])
+        );
+
+        let scratch_legacy = vec![
+            "hyprctl".into(),
+            "dispatch".into(),
+            "togglespecialworkspace".into(),
+            "scratchpad".into(),
+        ];
+        let (p3, fb3) = normalize_desktop_command(&scratch_legacy);
+        assert_eq!(
+            p3,
+            vec![
+                "hyprctl",
+                "dispatch",
+                "hl.dsp.workspace.toggle_special(\"scratchpad\")"
+            ]
+        );
+        assert_eq!(fb3, Some(scratch_legacy));
     }
 }

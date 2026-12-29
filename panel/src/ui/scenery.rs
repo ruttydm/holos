@@ -7,7 +7,8 @@ use rune::{
 
 use super::icons;
 use crate::model::{
-    Acoustic, COLOR_STANDARD, GestureState, Glasses, Hands, Pose, Style, TrackedHand, human_sound_name,
+    Acoustic, COLOR_STANDARD, CalibrationStatus, GestureState, Glasses, Hands, Pose, Style, TrackedHand,
+    human_sound_name,
 };
 use crate::theme::{GLIDE, LABEL, Look, NOTE, STRONG, digits};
 
@@ -510,14 +511,29 @@ pub fn hands_view(l: &Look, on: bool, hands: Option<&Hands>, guard: Option<f32>)
     }))
 }
 
-const ACOUSTIC_HEIGHT: f32 = 172.0;
+const ACOUSTIC_HEIGHT: f32 = 178.0;
 
-/// Live microphone VU meter, adaptive noise floor marker, hold state, and last trigger badge.
-/// Audio is never kept or recorded; distinguishes daemon-offline from confirmed mic-off.
+/// Live microphone VU meter, adaptive noise floor marker, guided calibration studio, hold state,
+/// and last trigger badge. Audio is never kept or recorded; distinguishes daemon-offline from
+/// confirmed mic-off.
 pub fn acoustic_view(l: &Look, daemon_up: bool, on: bool, acoustic: Option<&Acoustic>) -> El {
     let nothing = Acoustic::default();
+    let live_a = acoustic.filter(|_| daemon_up).unwrap_or(&nothing);
+
+    // Active guided calibration takes priority even when `acoustic.enabled == false` (temporary capture).
+    if daemon_up {
+        if let Some(cal) = live_a.calibration.as_ref().filter(|c| matches!(c.stage.as_str(), "warmup" | "recording")) {
+            return acoustic_calibrating_card(l, live_a, cal);
+        }
+    }
+
     let a = acoustic.filter(|_| daemon_up && on).unwrap_or(&nothing);
     let broken = daemon_up && on && a.error.is_some();
+    let done_badge = daemon_up
+        .then(|| live_a.calibration.as_ref())
+        .flatten()
+        .filter(|c| c.stage == "done")
+        .map(|c| format!("Saved · {} ({}%)", human_sound_name(&c.sound), c.consistency_pct));
 
     let state = if !daemon_up {
         "Microphone state unknown"
@@ -534,13 +550,19 @@ pub fn acoustic_view(l: &Look, daemon_up: bool, on: bool, acoustic: Option<&Acou
             format!("Holding: {}", human_sound_name(hold)),
             Some(format!("Hold · {} · {} ms", human_sound_name(hold), a.hold_duration_ms)),
             true,
+            false,
         );
     } else if let Some(ref last) = a.last_trigger {
+        let mut badge = format!("{} · {} ms", human_sound_name(&last.sound), last.latency_ms);
+        if let Some(ref act) = last.action {
+            badge.push_str(&format!(" · {act}"));
+        }
         return acoustic_active_card(
             l,
             a,
-            format!("Last trigger: {} ({} ms)", human_sound_name(&last.sound), last.latency_ms),
-            Some(format!("{} · {} ms", human_sound_name(&last.sound), last.latency_ms)),
+            format!("Last trigger: {badge}"),
+            Some(badge),
+            false,
             false,
         );
     } else {
@@ -548,7 +570,7 @@ pub fn acoustic_view(l: &Look, daemon_up: bool, on: bool, acoustic: Option<&Acou
     };
 
     if daemon_up && on && !broken && a.active {
-        return acoustic_active_card(l, a, state.to_owned(), None, false);
+        return acoustic_active_card(l, a, state.to_owned(), done_badge, false, true);
     }
 
     let (picture, light) = if broken || !daemon_up { (&icons::WARNING, l.warn) } else { (&icons::ACOUSTIC, l.muted) };
@@ -566,7 +588,8 @@ pub fn acoustic_view(l: &Look, daemon_up: bool, on: bool, acoustic: Option<&Acou
             text(note).key("note").font(NOTE).color(l.muted).max_w_full().align(rune::Align::Center).wrap()
         }));
 
-    el().key("acoustic-view")
+    let mut card = el()
+        .key("acoustic-view")
         .role("img")
         .label(state)
         .h(ACOUSTIC_HEIGHT)
@@ -575,10 +598,126 @@ pub fn acoustic_view(l: &Look, daemon_up: bool, on: bool, acoustic: Option<&Acou
         .radius(11.0)
         .clip_rounded(11.0)
         .fill(l.card)
-        .child(words)
+        .child(words);
+
+    if let Some(done) = done_badge {
+        let pill = row()
+            .key("cal-done")
+            .a11y_hidden()
+            .h(22.0)
+            .px(9.0)
+            .gap(6.0)
+            .items_center()
+            .radius(7.0)
+            .fill(l.page.mix(l.good, 0.24))
+            .child(el().key("light").size(6.0, 6.0).radius(3.0).fill(l.good))
+            .child(text(done).key("text").font(digits(LABEL)).color(l.ink));
+        card = card.child(pill.pin(None, Some(10.0), Some(10.0), None));
+    }
+    card
 }
 
-fn acoustic_active_card(l: &Look, a: &Acoustic, label: String, badge: Option<String>, holding: bool) -> El {
+fn acoustic_calibrating_card(l: &Look, a: &Acoustic, cal: &CalibrationStatus) -> El {
+    let level_norm = ((a.level_db + 64.0) / 64.0).clamp(0.0, 1.0);
+    let floor_norm = ((a.noise_floor_db + 64.0) / 64.0).clamp(0.0, 1.0);
+    let warming = cal.stage == "warmup";
+    let collected = cal.collected;
+    let target = cal.target.max(1);
+    let (track, fill_col, floor_col, speck, done_col, todo_col) = (
+        l.ink.alpha(0.09),
+        if warming { l.warn } else { l.accent },
+        l.ink.alpha(0.55),
+        l.ink.alpha(0.06),
+        l.accent,
+        l.ink.alpha(0.14),
+    );
+
+    let meter = canvas_with(move |[w, _h], _| {
+        let mut s = Shape::new();
+        const STEP: f32 = 20.0;
+        for row_i in 0..9 {
+            for col_i in 0..(w / STEP) as usize + 1 {
+                s = dot(s, [(col_i as f32 + 0.5) * STEP, (row_i as f32 + 0.5) * STEP], 0.8, speck);
+            }
+        }
+        let pad_x = 20.0;
+        let bar_w = (w - pad_x * 2.0).max(20.0);
+
+        // Live VU bar + adaptive noise floor tick.
+        let bar_y = 54.0;
+        let bar_h = 14.0;
+        s = s.rounded_rect([pad_x, bar_y, bar_w, bar_h], 7.0, track);
+        let fill_w = (bar_w * level_norm).max(if level_norm > 0.01 { 7.0 } else { 0.0 });
+        if fill_w > 0.0 {
+            s = s.rounded_rect([pad_x, bar_y, fill_w, bar_h], 7.0, fill_col);
+        }
+        let fx = pad_x + bar_w * floor_norm;
+        s = s.line([fx, bar_y - 5.0], [fx, bar_y + bar_h + 5.0], 1.5, LineCap::Round, floor_col);
+
+        // Segmented per-sample progress pips.
+        let pips_y = 82.0;
+        let pip_h = 7.0;
+        let gap = 5.0;
+        let total_gaps = gap * (target.saturating_sub(1) as f32);
+        let pip_w = ((bar_w - total_gaps) / target as f32).max(4.0);
+        for i in 0..target {
+            let px = pad_x + i as f32 * (pip_w + gap);
+            let col = if i < collected { done_col } else { todo_col };
+            s = s.rounded_rect([px, pips_y, pip_w, pip_h], 3.5, col);
+        }
+        s
+    });
+
+    let pill = |key: &'static str, fill: Color| {
+        row().key(key).a11y_hidden().h(22.0).px(9.0).gap(7.0).items_center().radius(7.0).fill(fill)
+    };
+    let sound_label = if cal.negative {
+        format!("{} (reject)", human_sound_name(&cal.sound))
+    } else {
+        human_sound_name(&cal.sound)
+    };
+    let status = pill("status", l.page.mix(if warming { l.warn } else { l.accent }, 0.24))
+        .child(el().key("light").size(6.0, 6.0).radius(3.0).fill(if warming { l.warn } else { l.accent }))
+        .child(text(format!("Calibrating · {sound_label}")).key("text").font(LABEL).color(l.ink));
+
+    let progress_text = if warming { "Warmup".into() } else { format!("{} / {}", cal.collected, cal.target) };
+    let counter = pill("progress", l.page.mix(l.ink, 0.10))
+        .child(text(progress_text).key("text").font(digits(LABEL)).color(l.ink));
+
+    let subline = cal
+        .last_sample
+        .clone()
+        .unwrap_or_else(|| format!("Level {:.0} dB · Floor {:.0} dB · Desktop triggers paused", a.level_db, a.noise_floor_db));
+
+    let prompt = col()
+        .key("prompt")
+        .a11y_hidden()
+        .gap(3.0)
+        .child(text(cal.message.clone()).key("cal-msg").font(STRONG).color(l.ink).max_w_full().wrap())
+        .child(text(subline).key("cal-sub").font(digits(NOTE)).color(l.muted).max_w_full().truncate());
+
+    el().key("acoustic-view")
+        .role("img")
+        .label(format!("Calibrating {}: {} of {}", human_sound_name(&cal.sound), cal.collected, cal.target))
+        .h(ACOUSTIC_HEIGHT)
+        .w_full()
+        .radius(11.0)
+        .clip_rounded(11.0)
+        .fill(l.card)
+        .child(behind(meter).key("meter").a11y_hidden())
+        .child(status.pin(Some(10.0), Some(10.0), None, None))
+        .child(counter.pin(None, Some(10.0), Some(10.0), None))
+        .child(prompt.pin(Some(20.0), None, Some(20.0), Some(14.0)))
+}
+
+fn acoustic_active_card(
+    l: &Look,
+    a: &Acoustic,
+    label: String,
+    badge: Option<String>,
+    holding: bool,
+    good_badge: bool,
+) -> El {
     let level_norm = ((a.level_db + 64.0) / 64.0).clamp(0.0, 1.0);
     let floor_norm = ((a.noise_floor_db + 64.0) / 64.0).clamp(0.0, 1.0);
     let snr = a.level_db - a.noise_floor_db;
@@ -643,8 +782,9 @@ fn acoustic_active_card(l: &Look, a: &Acoustic, label: String, badge: Option<Str
         .child(hint.pin(Some(20.0), None, None, Some(14.0)));
 
     if let Some(b) = badge {
+        let tint = if holding { l.warn } else if good_badge { l.good } else { l.accent };
         view = view.child(
-            pill("trigger", l.page.mix(if holding { l.warn } else { l.accent }, 0.30))
+            pill("trigger", l.page.mix(tint, 0.28))
                 .child(text(b).key("text").font(LABEL).color(l.ink))
                 .pin(None, Some(10.0), Some(10.0), None),
         );

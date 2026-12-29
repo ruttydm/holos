@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use rune::{LiveRegion, TextEdit, Tx};
 
 use crate::model::{
-    Acoustic, Config, DeviceCapabilities, Display, Glasses, Hands, Live, Mode, Profiles, Sensitivity, on_off,
+    Acoustic, Config, DeviceCapabilities, Display, Glasses, Hands, Live, Mode, Profiles, Sensitivity,
+    human_sound_name, on_off,
 };
 use crate::system::{
     Answer, Command, DISPLAY, First, GLIDE, HIDDEN_HZ, HOLOS, MOVING_HZ, QUIET_HZ, REPLUG, Source, System,
@@ -173,7 +174,15 @@ impl State {
             live.as_ref().map(|l| {
                 let device = l.device.as_ref().map(|d| (&d.product, &d.brand, &d.transport, &d.capabilities));
                 let hands = l.hands.as_ref().map(|h| (h.enabled, &h.mode, h.active, h.error.is_some()));
-                let acoustic = l.acoustic.as_ref().map(|a| (a.enabled, &a.mode, a.active, a.error.is_some()));
+                let acoustic = l.acoustic.as_ref().map(|a| {
+                    (
+                        a.enabled,
+                        &a.mode,
+                        a.active,
+                        a.error.is_some(),
+                        a.calibration.as_ref().map(|c| (&c.sound, &c.stage, c.collected)),
+                    )
+                });
                 (l.connected, &l.worn.state, device, hands, acoustic)
             })
         }
@@ -495,11 +504,22 @@ impl State {
     pub fn set_vad_snr(&mut self, db: f32, done: bool) {
         self.slide("acoustic.vad_snr_db", (db as f64 * 2.0).round() / 2.0, done);
     }
+    /// Maximum gap (ms) between two tongue clicks to fire `double_click`.
+    pub fn set_double_click_gap(&mut self, ms: f32, done: bool) {
+        self.slide("acoustic.double_click_window_ms", ((ms / 10.0).round() * 10.0) as f64, done);
+    }
     pub fn launch_acoustic_test(&mut self) {
         self.run(Command::new(TERMINAL_LAUNCH, &["holos acoustic test --local"], &[]).detached());
     }
-    pub fn launch_acoustic_calibrate(&mut self) {
-        self.run(Command::new(TERMINAL_LAUNCH, &["holos acoustic train click"], &[]).detached());
+    pub fn start_calibration(&mut self, sound: &str) {
+        self.run(Command::new(HOLOS, &["acoustic", "calibrate", "start", sound], &[]));
+    }
+    pub fn cancel_calibration(&mut self) {
+        self.run(Command::new(HOLOS, &["acoustic", "calibrate", "cancel"], &[]));
+    }
+    pub fn clear_calibration(&mut self, sound: &str) {
+        let done = format!("Cleared {}", human_sound_name(sound));
+        self.run(Command::new(HOLOS, &["acoustic", "profile", "delete", sound], &[]).done(done));
     }
     pub fn fetch_models(&mut self) {
         if !self.downloading {

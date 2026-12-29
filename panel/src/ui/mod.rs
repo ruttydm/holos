@@ -122,6 +122,7 @@ fn status(s: &State) -> (&'static str, Color) {
             _ => ("Connected", l.good),
         },
         // Without glasses it is about the hands or acoustic triggers.
+        _ if s.acoustic().is_some_and(|a| a.is_calibrating()) => ("Calibrating mic", l.accent),
         _ if s.camera_on() == Some(true) && s.mic_on() == Some(true) => ("Hands & acoustic", l.good),
         _ if s.camera_on() == Some(true) => match s.hands().is_some_and(|h| h.error.is_some()) {
             true => ("Hands not working", l.warn),

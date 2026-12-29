@@ -477,6 +477,39 @@ async fn handle_control_command(
                 Some(detail),
             ));
         }
+        DaemonControl::AcousticCalibrateStart {
+            sound,
+            samples,
+            sustained,
+            append,
+        } => {
+            let snap = acoustic_mgr
+                .start_calibration(sound, samples, sustained, append)
+                .await;
+            let detail = snap
+                .calibration
+                .as_ref()
+                .map(|c| format!("start:{}", c.sound));
+            hub.update_acoustic(snap, true, true);
+            hub.emit_event(EventMessage::new(
+                "acoustic_calibration",
+                connected,
+                None,
+                None,
+                detail,
+            ));
+        }
+        DaemonControl::AcousticCalibrateCancel => {
+            let snap = acoustic_mgr.cancel_calibration().await;
+            hub.update_acoustic(snap, true, true);
+            hub.emit_event(EventMessage::new(
+                "acoustic_calibration",
+                connected,
+                None,
+                None,
+                Some("cancelled".into()),
+            ));
+        }
         DaemonControl::InjectAcoustic(event) => {
             let upd = acoustic_mgr.inject_event(event, now_unix_ms()).await;
             publish_acoustic_update(hub, glasses_connected, upd);

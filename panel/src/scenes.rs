@@ -71,7 +71,42 @@ pub const ALL: &[(&str, fn(&mut State))] = &[
                 "level_db": -28.0,
                 "noise_floor_db": -58.0,
                 "profile_sounds": ["click", "pop"],
-                "last_trigger": {"sound": "double_click", "confidence": 0.91, "latency_ms": 26, "ts_ms": 1000}
+                "profile_classes": [
+                    {"name": "click", "negative": false, "sustained": false, "sample_count": 10, "consistency_pct": 91},
+                    {"name": "pop", "negative": false, "sustained": false, "sample_count": 10, "consistency_pct": 88},
+                    {"name": "keyboard", "negative": true, "sustained": false, "sample_count": 12, "consistency_pct": 84}
+                ],
+                "last_trigger": {
+                    "sound": "double_click",
+                    "confidence": 0.91,
+                    "latency_ms": 26,
+                    "ts_ms": 1000,
+                    "action": "Next workspace"
+                }
+            })),
+        );
+    }),
+    ("acoustic-calibrating", |s| {
+        *s = with_acoustic(
+            unplugged(Tab::Acoustic),
+            mic(json!({
+                "level_db": -22.0,
+                "noise_floor_db": -57.0,
+                "profile_sounds": ["click"],
+                "profile_classes": [
+                    {"name": "click", "negative": false, "sustained": false, "sample_count": 10, "consistency_pct": 91}
+                ],
+                "calibration": {
+                    "sound": "pop",
+                    "negative": false,
+                    "sustained": false,
+                    "stage": "recording",
+                    "collected": 4,
+                    "target": 10,
+                    "consistency_pct": 90,
+                    "message": "Make a clean lip pop — 6 left",
+                    "last_sample": "#4/10 · 30 ms · 890 Hz · +41 dB"
+                }
             })),
         );
     }),
@@ -331,10 +366,11 @@ fn config() -> serde_json::Value {
                 "swipe_up": ["hyprctl", "dispatch", "togglespecialworkspace"], "swipe_down": [],
                 "open_palm_hold": ["playerctl", "play-pause"], "point_dwell": [], "wrist_dial": "auto"}},
         "acoustic": {"enabled": false, "mode": "desktop", "device": "auto", "vad_snr_db": 12.0,
+            "double_click_window_ms": 450,
             "typing_guard": true, "speech_guard": true, "builtin_detectors": true,
             "desktop_bindings": {
                 "click": [],
-                "double_click": ["hyprctl", "dispatch", "workspace", "m+1"],
+                "double_click": ["hyprctl", "dispatch", "hl.dsp.focus({ workspace = \"m+1\" })"],
                 "pop": ["omarchy-shell", "-q", "media", "pause"],
                 "hiss_start": [], "hiss_end": []}}
     })

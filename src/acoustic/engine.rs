@@ -99,6 +99,8 @@ pub struct AcousticEngine {
     prolonged_unclassed_frames: u32,
     /// When `true`, skips guard suppression and exposes raw captured signatures for training.
     training_mode: bool,
+    /// When calibrating a sustained hold (`hiss`/`whistle`), skip sharp-decay early exit.
+    training_sustained: bool,
 }
 
 impl AcousticEngine {
@@ -119,11 +121,20 @@ impl AcousticEngine {
             speech_suppress_until_ms: 0,
             prolonged_unclassed_frames: 0,
             training_mode: false,
+            training_sustained: false,
         }
     }
 
     pub fn set_training_mode(&mut self, training: bool) {
+        self.set_training_mode_kind(training, false);
+    }
+
+    pub fn set_training_mode_kind(&mut self, training: bool, sustained: bool) {
         self.training_mode = training;
+        self.training_sustained = training && sustained;
+        self.burst = None;
+        self.hold = None;
+        self.hold_candidate = None;
     }
 
     pub fn update_config(&mut self, cfg: AcousticConfig) {
@@ -257,12 +268,13 @@ impl AcousticEngine {
                     b.frames.push(feat);
 
                     let dur_ms = (b.frames.len() as u32) * HOP_MS;
-                    // Fast decay early-exit: if impulse already peaked and dropped to < 30% of
-                    // peak amplitude (sharp transient!), finalize immediately for sub-35 ms latency!
-                    let sharp_decay = !self.training_mode
+                    // Fast decay early-exit: shared identically between live recognition AND
+                    // transient training so calibrated templates match live segmentation 1:1!
+                    // (Disabled only when calibrating sustained holds like hiss/whistle.)
+                    let sharp_decay = !self.training_sustained
                         && b.frames.len() >= 2
                         && dur_ms <= 60
-                        && hop_rms < b.peak_rms * 0.28;
+                        && hop_rms < b.peak_rms * 0.25;
 
                     if sharp_decay {
                         let finished = self.burst.take().unwrap();
@@ -284,7 +296,7 @@ impl AcousticEngine {
             }
         } else if let Some(b) = self.burst.as_mut() {
             b.quiet_tail_frames += 1;
-            let tail_needed = if self.training_mode { 2 } else { 1 };
+            let tail_needed = if self.training_sustained { 2 } else { 1 };
             if b.quiet_tail_frames >= tail_needed {
                 let finished = self.burst.take().unwrap();
                 self.prolonged_unclassed_frames = 0;
@@ -450,9 +462,11 @@ impl AcousticEngine {
             }
             self.recent_impulses.push_back(burst.onset_ts_ms);
 
-            // Detect laptop-chassis keyboard thud (strong sub-500 Hz thock + noisy flatness).
+            // Detect laptop-chassis keyboard thud (strong sub-500 Hz thock).
+            // Note: Asahi MacBook mic EQ keeps spectral flatness very low (0.01..0.15) even on
+            // keystrokes, so we rely on sub-500 Hz chassis energy rather than flatness.
             let low_ratio = sig.vector[12];
-            let chassis_thud = low_ratio >= 0.34 && sig.flatness >= 0.36 && sig.centroid_hz < 2_200.0;
+            let chassis_thud = low_ratio >= 0.34 && sig.centroid_hz < 1_650.0;
             if chassis_thud {
                 self.typing_suppress_until_ms = ts_ms + 500;
                 return Some(sig);
@@ -488,9 +502,10 @@ impl AcousticEngine {
             if let Some((prev_click, prev_vec)) = self.last_click {
                 let gap = ts_ms.saturating_sub(prev_click);
                 let spectral_sim = cosine_similarity(&sig.vector, &prev_vec);
+                let min_sim = if self.profile.has_class("click") { 0.42 } else { 0.55 };
                 if gap >= MIN_DOUBLE_CLICK_GAP_MS
                     && gap <= self.cfg.double_click_window_ms
-                    && spectral_sim >= 0.65
+                    && spectral_sim >= min_sim
                 {
                     self.last_click = None;
                     self.pending_single_click = None;
@@ -648,22 +663,25 @@ fn classify_builtin_transient(
         best = Some(("click".into(), conf));
     }
 
-    // 2. Lip pop ("pop"): short plosive with resonant oral-cavity peak in 450..1800 Hz, steep HF roll-off.
+    // 2. Lip pop ("pop"): tight bilabial oral-cavity resonance (500..1450 Hz) with minimal bass
+    // thud and minimal high-frequency scatter, avoiding false triggers from laptop keyboard switches.
     if !profile.has_class("pop")
-        && (10..=85).contains(&sig.duration_ms)
-        && sig.attack_ms <= 40
-        && sig.centroid_hz >= 380.0
-        && sig.centroid_hz <= 1_900.0
-        && (mid_low >= 0.35 || (low + mid_low >= 0.65 && low < 0.55))
-        && high < 0.18
-        && sig.flatness < 0.42
-        && sig.crest_factor >= 1.9
+        && (20..=85).contains(&sig.duration_ms)
+        && sig.attack_ms <= 35
+        && sig.centroid_hz >= 520.0
+        && sig.centroid_hz <= 1_450.0
+        && mid_low >= 0.52
+        && low < 0.28
+        && high < 0.10
+        && (mid_high + high) < 0.36
+        && sig.flatness < 0.35
+        && sig.crest_factor >= 2.5
     {
-        let cavity_score = ((mid_low - 0.30) / 0.55).clamp(0.0, 1.0);
-        let tone_score = ((0.42 - sig.flatness) / 0.38).clamp(0.0, 1.0);
-        let crisp_score = ((sig.crest_factor - 1.8) / 3.0).clamp(0.0, 1.0);
+        let cavity_score = ((mid_low - 0.50) / 0.45).clamp(0.0, 1.0);
+        let tone_score = ((0.35 - sig.flatness) / 0.32).clamp(0.0, 1.0);
+        let crisp_score = ((sig.crest_factor - 2.4) / 3.0).clamp(0.0, 1.0);
         let conf =
-            (0.56 + 0.20 * cavity_score + 0.16 * tone_score + 0.06 * crisp_score).clamp(0.0, 0.96);
+            (0.58 + 0.20 * cavity_score + 0.14 * tone_score + 0.06 * crisp_score).clamp(0.0, 0.96);
         if best.as_ref().is_none_or(|(_, b)| conf > *b) {
             best = Some(("pop".into(), conf));
         }

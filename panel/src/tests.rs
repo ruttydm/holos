@@ -555,12 +555,10 @@ fn acoustic_triggers_are_set_up_with_or_without_glasses() {
             "Live test",
             "omarchy-launch-floating-terminal-with-presentation holos acoustic test --local",
         ),
-        (
-            "profile",
-            "button",
-            "Calibrate",
-            "omarchy-launch-floating-terminal-with-presentation holos acoustic train click",
-        ),
+        ("cal-click", "button", "Train", "holos acoustic calibrate start click"),
+        ("cal-pop", "button", "Train", "holos acoustic calibrate start pop"),
+        ("cal-keyboard", "button", "Train", "holos acoustic calibrate start keyboard"),
+        ("cal-hiss", "button", "Train", "holos acoustic calibrate start hiss"),
     ];
     for s in [scenes::worn(Tab::Acoustic), scenes::unplugged(Tab::Acoustic)] {
         let mut rt = panel(s);
@@ -569,6 +567,27 @@ fn acoustic_triggers_are_set_up_with_or_without_glasses() {
             assert_eq!(sent(&mut rt), [command], "{name}");
         }
     }
+
+    // Active calibration exposes Cancel in both the banner and the active row, and trained sounds expose Clear.
+    let mut cal_state = scenes::blank();
+    scenes::ALL
+        .iter()
+        .find(|(n, _)| *n == "acoustic-calibrating")
+        .unwrap()
+        .1(&mut cal_state);
+    let mut rt_cal = panel(cal_state);
+    rt_cal.click_by_role_in("calibrating-banner", "button", "Cancel");
+    assert_eq!(sent(&mut rt_cal), ["holos acoustic calibrate cancel"]);
+
+    let mut active_state = scenes::blank();
+    scenes::ALL
+        .iter()
+        .find(|(n, _)| *n == "acoustic-active")
+        .unwrap()
+        .1(&mut active_state);
+    let mut rt_act = panel(active_state);
+    rt_act.click_by_role_in("cal-click", "button", "Clear Tongue click");
+    assert_eq!(sent(&mut rt_act), ["holos acoustic profile delete click"]);
 
     // Disconnected daemon must never falsely claim the microphone is off and private.
     let mut offline = scenes::unplugged(Tab::Acoustic);

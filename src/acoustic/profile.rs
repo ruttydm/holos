@@ -197,25 +197,30 @@ impl TrainedSoundClass {
     }
 
     /// Per-dimension spread with a safe floor so small training sets don't overfit to zero variance.
+    /// Gives gentler weight to burst duration/attack so slight live-vs-train tail differences
+    /// never reject a genuine calibrated sound.
     pub fn inv_std(&self) -> [f32; SIGNATURE_DIM] {
         let mut out = [1.0f32; SIGNATURE_DIM];
-        if self.samples.len() < 3 {
-            return out;
+        if self.samples.len() >= 3 {
+            let mean = self.centroid();
+            for i in 0..SIGNATURE_DIM {
+                let var = self
+                    .samples
+                    .iter()
+                    .map(|s| {
+                        let d = s.vector[i] - mean[i];
+                        d * d
+                    })
+                    .sum::<f32>()
+                    / self.samples.len() as f32;
+                let std = var.sqrt().clamp(0.18, 1.5);
+                out[i] = (0.35 / std).clamp(0.4, 2.0);
+            }
         }
-        let mean = self.centroid();
-        for i in 0..SIGNATURE_DIM {
-            let var = self
-                .samples
-                .iter()
-                .map(|s| {
-                    let d = s.vector[i] - mean[i];
-                    d * d
-                })
-                .sum::<f32>()
-                / self.samples.len() as f32;
-            let std = var.sqrt().clamp(0.18, 1.5);
-            out[i] = (0.35 / std).clamp(0.4, 2.0);
-        }
+        // Keep duration [16] and attack [17] softly weighted for transients so natural ring-down
+        // variation (e.g. 25 ms vs 55 ms) doesn't overpower spectral MFCC + band timbre.
+        out[16] *= 0.35;
+        out[17] *= 0.35;
         out
     }
 
@@ -449,8 +454,8 @@ impl AcousticProfile {
         scores.sort_by(|a, b| a.dist.total_cmp(&b.dist));
 
         let best = &scores[0];
-        let max_accept_dist = 1.65f32;
-        if best.dist > max_accept_dist || best.cosine < 0.60 {
+        let max_accept_dist = 1.90f32;
+        if best.dist > max_accept_dist || best.cosine < 0.55 {
             return None;
         }
 
@@ -486,9 +491,9 @@ impl AcousticProfile {
         };
 
         // Smooth confidence curve combining distance and cosine similarity.
-        let dist_conf = (-best.dist * best.dist * 0.34).exp();
-        let cos_conf = ((best.cosine - 0.55) / 0.45).clamp(0.0, 1.0);
-        let confidence = (0.65 * dist_conf + 0.35 * cos_conf) * margin_boost;
+        let dist_conf = (-best.dist * best.dist * 0.28).exp();
+        let cos_conf = ((best.cosine - 0.50) / 0.50).clamp(0.0, 1.0);
+        let confidence = (0.62 * dist_conf + 0.38 * cos_conf) * margin_boost;
 
         Some(ProfileMatch {
             sound: best.name.clone(),

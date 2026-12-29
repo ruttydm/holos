@@ -497,11 +497,49 @@ pub struct Acoustic {
     pub noise_floor_db: f32,
     pub level_db: f32,
     pub profile_sounds: Vec<String>,
+    pub profile_classes: Vec<ProfileClassInfo>,
+    pub calibration: Option<CalibrationStatus>,
     pub last_trigger: Option<AcousticTrigger>,
     pub active_hold: Option<String>,
     pub hold_duration_ms: u64,
     pub suppressed_reason: Option<String>,
     pub error: Option<String>,
+}
+
+impl Acoustic {
+    pub fn class_info(&self, name: &str) -> Option<&ProfileClassInfo> {
+        self.profile_classes.iter().find(|c| c.name == name)
+    }
+
+    pub fn is_calibrating(&self) -> bool {
+        self.calibration
+            .as_ref()
+            .is_some_and(|c| matches!(c.stage.as_str(), "warmup" | "recording"))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ProfileClassInfo {
+    pub name: String,
+    pub negative: bool,
+    pub sustained: bool,
+    pub sample_count: usize,
+    pub consistency_pct: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct CalibrationStatus {
+    pub sound: String,
+    pub negative: bool,
+    pub sustained: bool,
+    pub stage: String,
+    pub collected: usize,
+    pub target: usize,
+    pub consistency_pct: u32,
+    pub message: String,
+    pub last_sample: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -511,6 +549,7 @@ pub struct AcousticTrigger {
     pub confidence: f32,
     pub latency_ms: u32,
     pub ts_ms: u64,
+    pub action: Option<String>,
 }
 
 pub fn human_sound_name(raw: &str) -> String {

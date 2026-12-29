@@ -115,7 +115,7 @@ confidence_threshold = 0.62
 # Refractory cooldown (ms) between discrete triggers
 cooldown_ms = 160
 # Max gap (ms) between two tongue clicks to compose `double_click`
-double_click_window_ms = 280
+double_click_window_ms = 450
 # If false (default), single `click` fires immediately (~30 ms) and a 2nd click emits `double_click`.
 # Set true if you bind both `click` and `double_click` to mutually exclusive desktop commands.
 double_click_defer_single = false
@@ -133,8 +133,8 @@ builtin_detectors = true
 [acoustic.desktop_bindings]
 # Keep normal mouse/keyboard untouched: single click is unbound by default on Desktop (always live in Spatial mode!).
 click = []
-# Double tongue click ("tck-tck") -> Omarchy next workspace (SUPER+TAB equivalent; or "previous_per_monitor" to flip back/forth)
-double_click = ["hyprctl", "dispatch", "workspace", "m+1"]
+# Double tongue click ("tck-tck") -> Omarchy next workspace (Hyprland Lua dispatcher; falls back to legacy Hyprland automatically)
+double_click = ["hyprctl", "dispatch", "hl.dsp.focus({ workspace = \"m+1\" })"]
 # Lip pop ("pop") -> Pause media via Omarchy shell IPC (pause-only by default so accidental triggers never start loud playback)
 pop = ["omarchy-shell", "-q", "media", "pause"]
 # Soft hiss ("tss"/"shh") hold -> optional push-to-talk dictation, e.g.:
@@ -146,5 +146,5 @@ whistle_start = []
 whistle_end = []
 
 [acoustic.desktop_bindings.custom]
-# Bind any personal sound trained with `holos acoustic train <name>`, e.g.:
-# snap = ["hyprctl", "dispatch", "togglespecialworkspace", "scratchpad"]
+# Bind any personal sound trained with `holos acoustic train <name>` or inside Rune -> Acoustic, e.g.:
+# snap = ["hyprctl", "dispatch", "hl.dsp.workspace.toggle_special(\"scratchpad\")"]

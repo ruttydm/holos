@@ -110,7 +110,7 @@ pub fn run_train_wizard(
     train_cfg.vad_snr_db = train_cfg.vad_snr_db.min(10.0);
 
     let mut engine = AcousticEngine::new(train_cfg, AcousticProfile::default());
-    engine.set_training_mode(true);
+    engine.set_training_mode_kind(true, sustained);
 
     println!(
         "Holos Acoustic Calibration — `{sound}` ({}{})",
@@ -177,7 +177,12 @@ pub fn run_train_wizard(
         }
 
         if let Some(sig) = step.captured_signature {
-            if last_capture_at.elapsed() < Duration::from_millis(280) {
+            let min_gap = if negative {
+                Duration::from_millis(140)
+            } else {
+                Duration::from_millis(260)
+            };
+            if last_capture_at.elapsed() < min_gap {
                 continue;
             }
             // Quality gate: ignore tiny glitches (< 10 ms or SNR < 8 dB) and clipped bangs.
@@ -192,9 +197,9 @@ pub fn run_train_wizard(
                 last_capture_at = Instant::now();
                 continue;
             }
-            if !sustained && !negative && sig.duration_ms > 110 {
+            if !sustained && !negative && sig.duration_ms > 120 {
                 println!(
-                    "\r  ! skipped long sound ({} ms) — keep `{sound}` crisp (< 110 ms)          ",
+                    "\r  ! skipped long sound ({} ms) — keep `{sound}` crisp (< 120 ms)          ",
                     sig.duration_ms
                 );
                 last_capture_at = Instant::now();

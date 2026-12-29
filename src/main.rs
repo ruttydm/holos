@@ -284,6 +284,11 @@ enum AcousticCmd {
         #[arg(long)]
         clear: bool,
     },
+    /// Control daemon-hosted in-app calibration over holos.sock (used by Rune panel & scripts)
+    Calibrate {
+        #[command(subcommand)]
+        action: AcousticCalibrateCmd,
+    },
     /// Inspect or manage your local calibrated acoustic sound profile
     Profile {
         #[command(subcommand)]
@@ -298,6 +303,26 @@ enum AcousticCmd {
         #[arg(long)]
         device: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum AcousticCalibrateCmd {
+    /// Start daemon-hosted guided calibration for one sound (`click`, `pop`, `keyboard`, `hiss`, ...)
+    Start {
+        /// Sound name to calibrate (e.g. click, pop, keyboard, hiss)
+        sound: String,
+        /// Number of samples to collect (3..=40)
+        #[arg(long, short = 'n')]
+        samples: Option<usize>,
+        /// Force sustained-hold calibration mode
+        #[arg(long)]
+        sustained: bool,
+        /// Append samples instead of replacing existing calibration
+        #[arg(long)]
+        append: bool,
+    },
+    /// Cancel an active daemon-hosted calibration session
+    Cancel,
 }
 
 #[derive(Subcommand)]
@@ -916,8 +941,13 @@ async fn cmd_acoustic(
                     AcousticProfile::default_path().display()
                 );
                 if let Some(last) = acoustic_val.get("last_trigger").filter(|v| v.is_object()) {
+                    let act = last
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .map(|a| format!(" -> {a}"))
+                        .unwrap_or_default();
                     println!(
-                        "Last Trigger  : {} (conf={:.0}%, latency={} ms)",
+                        "Last Trigger  : {} (conf={:.0}%, latency={} ms){act}",
                         last["sound"].as_str().unwrap_or("?"),
                         last["confidence"].as_f64().unwrap_or(0.0) * 100.0,
                         last["latency_ms"].as_u64().unwrap_or(0),
@@ -1217,6 +1247,36 @@ async fn cmd_acoustic(
             }
             Ok(())
         }
+        AcousticCmd::Calibrate { action } => match action {
+            AcousticCalibrateCmd::Start {
+                sound,
+                samples,
+                sustained,
+                append,
+            } => {
+                let payload = serde_json::json!({
+                    "cmd": "acoustic_calibrate_start",
+                    "sound": sound,
+                    "samples": samples,
+                    "sustained": sustained.then_some(true),
+                    "append": append,
+                });
+                send_daemon_json(sock_path, &payload, "acoustic_calibrate_start").await?;
+                println!(
+                    "{}",
+                    serde_json::json!({ "ok": true, "calibrating": sound })
+                );
+                Ok(())
+            }
+            AcousticCalibrateCmd::Cancel => {
+                let payload = serde_json::json!({
+                    "cmd": "acoustic_calibrate_cancel",
+                });
+                send_daemon_json(sock_path, &payload, "acoustic_calibrate_cancel").await?;
+                println!("{}", serde_json::json!({ "ok": true, "cancelled": true }));
+                Ok(())
+            }
+        },
         AcousticCmd::Profile { action } => {
             let path = AcousticProfile::default_path();
             match action.unwrap_or(AcousticProfileCmd::List { json: false }) {

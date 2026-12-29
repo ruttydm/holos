@@ -218,6 +218,16 @@ pub enum ClientCommand {
         #[serde(default)]
         persisted: bool,
     },
+    AcousticCalibrateStart {
+        sound: String,
+        #[serde(default)]
+        samples: Option<usize>,
+        #[serde(default)]
+        sustained: Option<bool>,
+        #[serde(default)]
+        append: bool,
+    },
+    AcousticCalibrateCancel,
     InjectAcoustic {
         event: InjectAcousticEvent,
     },
@@ -238,6 +248,13 @@ pub enum DaemonControl {
         mode: Option<AcousticMode>,
         persisted: bool,
     },
+    AcousticCalibrateStart {
+        sound: String,
+        samples: Option<usize>,
+        sustained: Option<bool>,
+        append: bool,
+    },
+    AcousticCalibrateCancel,
     InjectAcoustic(InjectAcousticEvent),
 }
 
@@ -677,6 +694,48 @@ async fn handle_client(stream: UnixStream, hub: Arc<IpcHub>) {
                                         break;
                                     }
                                 }
+                                Ok(ClientCommand::AcousticCalibrateStart {
+                                    sound,
+                                    samples,
+                                    sustained,
+                                    append,
+                                }) => {
+                                    let ok = hub
+                                        .ctrl_tx
+                                        .send(DaemonControl::AcousticCalibrateStart {
+                                            sound,
+                                            samples,
+                                            sustained,
+                                            append,
+                                        })
+                                        .is_ok();
+                                    let ack = AckMessage {
+                                        v: PROTOCOL_VERSION,
+                                        msg_type: "ack",
+                                        cmd: "acoustic_calibrate_start".into(),
+                                        ok,
+                                        error: None,
+                                    };
+                                    if write_json(&mut write_half, &ack).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(ClientCommand::AcousticCalibrateCancel) => {
+                                    let ok = hub
+                                        .ctrl_tx
+                                        .send(DaemonControl::AcousticCalibrateCancel)
+                                        .is_ok();
+                                    let ack = AckMessage {
+                                        v: PROTOCOL_VERSION,
+                                        msg_type: "ack",
+                                        cmd: "acoustic_calibrate_cancel".into(),
+                                        ok,
+                                        error: None,
+                                    };
+                                    if write_json(&mut write_half, &ack).await.is_err() {
+                                        break;
+                                    }
+                                }
                                 Ok(ClientCommand::InjectAcoustic { event }) => {
                                     let ok = hub
                                         .ctrl_tx
@@ -846,6 +905,37 @@ mod tests {
         assert!(matches!(
             ctrl_rx.try_recv(),
             Ok(DaemonControl::InjectAcoustic(ev)) if ev.sound == "double_click"
+        ));
+
+        // Send acoustic_calibrate_start & cancel commands
+        w.write_all(b"{\"cmd\":\"acoustic_calibrate_start\",\"sound\":\"pop\",\"samples\":10}\n")
+            .await
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let ack4: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(ack4["cmd"], "acoustic_calibrate_start");
+        assert_eq!(ack4["ok"], true);
+        assert!(matches!(
+            ctrl_rx.try_recv(),
+            Ok(DaemonControl::AcousticCalibrateStart {
+                sound,
+                samples: Some(10),
+                ..
+            }) if sound == "pop"
+        ));
+
+        w.write_all(b"{\"cmd\":\"acoustic_calibrate_cancel\"}\n")
+            .await
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let ack5: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(ack5["cmd"], "acoustic_calibrate_cancel");
+        assert_eq!(ack5["ok"], true);
+        assert!(matches!(
+            ctrl_rx.try_recv(),
+            Ok(DaemonControl::AcousticCalibrateCancel)
         ));
 
         let _ = shut_tx.send(true);

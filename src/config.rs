@@ -496,7 +496,7 @@ impl AppConfig {
                 self.acoustic.cooldown_ms = parse_u64(value)?.clamp(60, 2000)
             }
             "acoustic.double_click_window_ms" => {
-                self.acoustic.double_click_window_ms = parse_u64(value)?.clamp(120, 600)
+                self.acoustic.double_click_window_ms = parse_u64(value)?.clamp(160, 750)
             }
             "acoustic.double_click_defer_single" => {
                 self.acoustic.double_click_defer_single = parse_bool(value)?
@@ -515,24 +515,21 @@ impl AppConfig {
                     self.acoustic.desktop_bindings.double_click = vec![
                         "hyprctl".into(),
                         "dispatch".into(),
-                        "workspace".into(),
-                        "m+1".into(),
+                        "hl.dsp.focus({ workspace = \"m+1\" })".into(),
                     ];
                 }
                 "former" | "previous_per_monitor" | "toggle" => {
                     self.acoustic.desktop_bindings.double_click = vec![
                         "hyprctl".into(),
                         "dispatch".into(),
-                        "workspace".into(),
-                        "previous_per_monitor".into(),
+                        "hl.dsp.focus({ workspace = \"previous_per_monitor\" })".into(),
                     ];
                 }
                 "prev" | "workspace_prev" => {
                     self.acoustic.desktop_bindings.double_click = vec![
                         "hyprctl".into(),
                         "dispatch".into(),
-                        "workspace".into(),
-                        "m-1".into(),
+                        "hl.dsp.focus({ workspace = \"m-1\" })".into(),
                     ];
                 }
                 "off" | "none" => {
@@ -565,8 +562,7 @@ impl AppConfig {
                     self.acoustic.desktop_bindings.pop = vec![
                         "hyprctl".into(),
                         "dispatch".into(),
-                        "togglespecialworkspace".into(),
-                        "scratchpad".into(),
+                        "hl.dsp.workspace.toggle_special(\"scratchpad\")".into(),
                     ];
                 }
                 "off" | "none" => {
@@ -643,7 +639,11 @@ lock_screen = false
         cfg.set_key("acoustic.preset.double_click", "former").unwrap();
         assert_eq!(
             cfg.acoustic.desktop_bindings.double_click,
-            vec!["hyprctl", "dispatch", "workspace", "previous_per_monitor"]
+            vec![
+                "hyprctl",
+                "dispatch",
+                "hl.dsp.focus({ workspace = \"previous_per_monitor\" })"
+            ]
         );
         cfg.set_key("acoustic.preset.pop", "play_pause").unwrap();
         assert_eq!(
