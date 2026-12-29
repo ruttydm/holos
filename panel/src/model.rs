@@ -186,6 +186,8 @@ pub struct Profile {
     pub omarchy_theme: Option<String>,
     pub hands_enabled: Option<bool>,
     pub hands_mode: Option<String>,
+    pub acoustic_enabled: Option<bool>,
+    pub acoustic_mode: Option<String>,
 }
 
 impl Profile {
@@ -225,6 +227,17 @@ impl Profile {
                 out.push(format!("{} hands", Mode::named(mode).map_or_else(|| capitalized(mode), |m| m.name().into())));
             }
             (Some(true), None) => out.push("Hands".into()),
+            (None, None) => {}
+        }
+        match (self.acoustic_enabled, &self.acoustic_mode) {
+            (Some(false), _) => out.push("Mic off".into()),
+            (_, Some(mode)) => {
+                out.push(format!(
+                    "{} acoustic",
+                    Mode::named(mode).map_or_else(|| capitalized(mode), |m| m.name().into())
+                ));
+            }
+            (Some(true), None) => out.push("Acoustic".into()),
             (None, None) => {}
         }
         out.extend(self.omarchy_theme.as_ref().filter(|t| !t.is_empty()).map(|t| format!("{t} theme")));
@@ -332,6 +345,8 @@ pub struct Live {
     pub pose: Option<Pose>,
     /// Left out by daemons from before hand tracking.
     pub hands: Option<Hands>,
+    /// Left out by daemons from before acoustic triggers.
+    pub acoustic: Option<Acoustic>,
     /// Present while firmware maintenance mode is active.
     pub maintenance: Option<MaintenanceInfo>,
 }
@@ -682,6 +697,77 @@ impl GestureState {
         let words: Vec<String> = self.kind.split('_').map(capitalized).collect();
         Some(words.join(" ").replace("Two Hand", "Two-Hand"))
     }
+}
+
+/// Non-language mouth-sound triggers from the local microphone. Works without glasses.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Acoustic {
+    pub enabled: bool,
+    pub active: bool,
+    pub mode: String,
+    pub source: String,
+    pub listening: bool,
+    pub noise_floor_db: f32,
+    pub level_db: f32,
+    pub profile_sounds: Vec<String>,
+    pub profile_classes: Vec<ProfileClassInfo>,
+    pub calibration: Option<CalibrationStatus>,
+    pub last_trigger: Option<AcousticTrigger>,
+    pub active_hold: Option<String>,
+    pub hold_duration_ms: u64,
+    pub suppressed_reason: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Acoustic {
+    pub fn class_info(&self, name: &str) -> Option<&ProfileClassInfo> {
+        self.profile_classes.iter().find(|c| c.name == name)
+    }
+
+    pub fn is_calibrating(&self) -> bool {
+        self.calibration
+            .as_ref()
+            .is_some_and(|c| matches!(c.stage.as_str(), "warmup" | "recording"))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ProfileClassInfo {
+    pub name: String,
+    pub negative: bool,
+    pub sustained: bool,
+    pub sample_count: usize,
+    pub consistency_pct: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct CalibrationStatus {
+    pub sound: String,
+    pub negative: bool,
+    pub sustained: bool,
+    pub stage: String,
+    pub collected: usize,
+    pub target: usize,
+    pub consistency_pct: u32,
+    pub message: String,
+    pub last_sample: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct AcousticTrigger {
+    pub sound: String,
+    pub confidence: f32,
+    pub latency_ms: u32,
+    pub ts_ms: u64,
+    pub action: Option<String>,
+}
+
+pub fn human_sound_name(raw: &str) -> String {
+    raw.split('_').filter(|w| !w.is_empty()).map(capitalized).collect::<Vec<_>>().join(" ")
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]

@@ -4,6 +4,7 @@ import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
@@ -28,7 +29,7 @@ const state = {
 };
 
 function runtimeDir(t) {
-  const dir = fs.mkdtempSync(path.join(import.meta.dirname, ".holos-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "holos-test-"));
   const old = process.env.XDG_RUNTIME_DIR;
   process.env.XDG_RUNTIME_DIR = dir;
   t.after(() => {
@@ -144,7 +145,7 @@ async function startBridge(t, options) {
 test("v2 subscription relays and caches both frames, forwards validated hands_set and clears stale hands", async (t) => {
   const { commands, publish, connect, disconnect } = await startBridge(t);
   assert.deepEqual(commands[0], {
-    cmd: "subscribe", rate_hz: 60, events_only: false, topics: ["pose", "hands", "gestures"],
+    cmd: "subscribe", rate_hz: 60, events_only: false, topics: ["pose", "hands", "gestures", "acoustic"],
   });
   const { ws, messages } = connect();
   await once(ws, "open");

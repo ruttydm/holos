@@ -97,3 +97,54 @@ open_palm_hold = ["playerctl", "play-pause"]
 point_dwell = []
 # "auto" (brightness if glasses connected, else PipeWire volume), "volume", "brightness", or "none"
 wrist_dial = "auto"
+
+[acoustic]
+# Ultra-low-latency, privacy-first non-language mouth-sound triggers (works bare-laptop or with glasses).
+# Microphone stays OFF by default (0% CPU). Toggle anytime with `holos acoustic toggle`.
+enabled = false
+# "desktop" (hands-free laptop shortcuts), "spatial" (3D Holofacts & parts CAD), or "passthrough"
+mode = "desktop"
+# PipeWire/Pulse source name (e.g. "omarchy_asahi_mic") or "auto" for default mic
+device = "auto"
+# Minimum dB above adaptive room noise floor required to open the VAD gate
+vad_snr_db = 12.0
+# Minimum absolute RMS level (dBFS) to consider
+min_db = -48.0
+# Minimum classifier confidence (0.0..=1.0)
+confidence_threshold = 0.62
+# Refractory cooldown (ms) between discrete triggers
+cooldown_ms = 160
+# Max gap (ms) between two tongue clicks to compose `double_click`
+double_click_window_ms = 450
+# If false (default), single `click` fires immediately (~30 ms) and a 2nd click emits `double_click`.
+# Set true if you bind both `click` and `double_click` to mutually exclusive desktop commands.
+double_click_defer_single = false
+# Sustained hiss/whistle onset duration (ms) before engaging hold clutch
+hold_onset_ms = 80
+# Sustained hold quiet release hysteresis (ms)
+hold_release_ms = 65
+# Reject rhythmic keyboard typing trains and laptop-chassis keystroke thuds
+typing_guard = true
+# Reject multi-frame speech/coughs and briefly suppress trailing spoken plosives
+speech_guard = true
+# Keep built-in zero-shot click/pop/hiss/whistle detectors active for untrained sounds
+builtin_detectors = true
+
+[acoustic.desktop_bindings]
+# Keep normal mouse/keyboard untouched: single click is unbound by default on Desktop (always live in Spatial mode!).
+click = []
+# Double tongue click ("tck-tck") -> Omarchy next workspace (Hyprland Lua dispatcher; falls back to legacy Hyprland automatically)
+double_click = ["hyprctl", "dispatch", "hl.dsp.focus({ workspace = \"m+1\" })"]
+# Lip pop ("pop") -> Pause media via Omarchy shell IPC (pause-only by default so accidental triggers never start loud playback)
+pop = ["omarchy-shell", "-q", "media", "pause"]
+# Soft hiss ("tss"/"shh") hold -> optional push-to-talk dictation, e.g.:
+# hiss_start = ["omarchy-dictation", "start"]
+# hiss_end = ["omarchy-dictation", "stop"]
+hiss_start = []
+hiss_end = []
+whistle_start = []
+whistle_end = []
+
+[acoustic.desktop_bindings.custom]
+# Bind any personal sound trained with `holos acoustic train <name>` or inside Rune -> Acoustic, e.g.:
+# snap = ["hyprctl", "dispatch", "hl.dsp.workspace.toggle_special(\"scratchpad\")"]

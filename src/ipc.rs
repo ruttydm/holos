@@ -10,11 +10,14 @@
 //!   + standalone/AR 21-joint `hands` & `gesture`) plus discrete `"type": "event"` lines.
 //! - Client commands:
 //!   - `{"cmd":"status"}`
-//!   - `{"cmd":"subscribe","rate_hz":60,"events_only":false,"topics":["pose","hands","gestures"]}`
+//!   - `{"cmd":"subscribe","rate_hz":60,"events_only":false,"topics":["pose","hands","gestures","acoustic"]}`
 //!   - `{"cmd":"recenter"}` | `{"cmd":"recalibrate"}` | `{"cmd":"reload_config"}`
 //!   - `{"cmd":"hands_set","enabled":true,"mode":"spatial"}`
 //!   - `{"cmd":"inject_hands","frame":{"hands":[...]}}`
+//!   - `{"cmd":"acoustic_set","enabled":true,"mode":"desktop"}`
+//!   - `{"cmd":"inject_acoustic","event":{"sound":"double_click","confidence":0.95}}`
 
+use crate::acoustic::{AcousticMode, AcousticSnapshot, InjectAcousticEvent};
 use crate::drivers::DeviceCapabilities;
 use crate::fusion::{EulerDeg, FusedPose};
 use crate::hands::{HandsMode, HandsSnapshot, RawHandFrame};
@@ -106,24 +109,44 @@ pub struct StateMessage {
     pub worn: WornSnapshot,
     pub pose: Option<PoseSnapshot>,
     pub hands: HandsSnapshot,
+    pub acoustic: AcousticSnapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub maintenance: Option<MaintenanceStatus>,
 }
 
 impl StateMessage {
     pub fn disconnected() -> Self {
-        Self::disconnected_with_hands(HandsSnapshot::disabled(
-            HandsMode::Desktop,
-            crate::hands::models_ready(),
-        ))
+        Self::disconnected_with(
+            HandsSnapshot::disabled(HandsMode::Desktop, crate::hands::models_ready()),
+            AcousticSnapshot::disabled(AcousticMode::Desktop, Vec::new()),
+        )
     }
 
     pub fn disconnected_with_hands(hands: HandsSnapshot) -> Self {
-        Self::disconnected_with_hands_and_maintenance(hands, None)
+        Self::disconnected_with(
+            hands,
+            AcousticSnapshot::disabled(AcousticMode::Desktop, Vec::new()),
+        )
+    }
+
+    pub fn disconnected_with(hands: HandsSnapshot, acoustic: AcousticSnapshot) -> Self {
+        Self::disconnected_with_all(hands, acoustic, None)
     }
 
     pub fn disconnected_with_hands_and_maintenance(
         hands: HandsSnapshot,
+        maintenance: Option<MaintenanceStatus>,
+    ) -> Self {
+        Self::disconnected_with_all(
+            hands,
+            AcousticSnapshot::disabled(AcousticMode::Desktop, Vec::new()),
+            maintenance,
+        )
+    }
+
+    pub fn disconnected_with_all(
+        hands: HandsSnapshot,
+        acoustic: AcousticSnapshot,
         maintenance: Option<MaintenanceStatus>,
     ) -> Self {
         let now = now_unix_ms();
@@ -143,6 +166,7 @@ impl StateMessage {
             },
             pose: None,
             hands,
+            acoustic,
             maintenance,
         }
     }
@@ -239,6 +263,27 @@ pub enum ClientCommand {
         #[serde(default)]
         session_id: Option<String>,
     },
+    AcousticSet {
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        mode: Option<AcousticMode>,
+        #[serde(default)]
+        persisted: bool,
+    },
+    AcousticCalibrateStart {
+        sound: String,
+        #[serde(default)]
+        samples: Option<usize>,
+        #[serde(default)]
+        sustained: Option<bool>,
+        #[serde(default)]
+        append: bool,
+    },
+    AcousticCalibrateCancel,
+    InjectAcoustic {
+        event: InjectAcousticEvent,
+    },
 }
 
 fn default_maint_kind() -> String {
@@ -270,6 +315,19 @@ pub enum DaemonControl {
         session_id: Option<String>,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    AcousticSet {
+        enabled: Option<bool>,
+        mode: Option<AcousticMode>,
+        persisted: bool,
+    },
+    AcousticCalibrateStart {
+        sound: String,
+        samples: Option<usize>,
+        sustained: Option<bool>,
+        append: bool,
+    },
+    AcousticCalibrateCancel,
+    InjectAcoustic(InjectAcousticEvent),
 }
 
 #[derive(Debug, Clone)]
@@ -473,6 +531,26 @@ impl IpcHub {
             guard.pose = None;
         }
         self.broadcast_state(&guard, true);
+    }
+
+    /// Update only the `acoustic` block of the shared state and broadcast to listeners
+    /// (works standalone even when no AR glasses are connected).
+    pub fn update_acoustic(
+        &self,
+        acoustic: AcousticSnapshot,
+        broadcast_if_listeners: bool,
+        immediate: bool,
+    ) {
+        let mut guard = self.state.write().unwrap();
+        guard.ts_ms = now_unix_ms();
+        guard.acoustic = acoustic;
+        if broadcast_if_listeners {
+            self.broadcast_state(&guard, immediate);
+        }
+    }
+
+    pub fn current_acoustic(&self) -> AcousticSnapshot {
+        self.state.read().unwrap().acoustic.clone()
     }
 
     pub fn emit_event(&self, evt: EventMessage) {
@@ -845,6 +923,92 @@ async fn handle_client(stream: UnixStream, hub: Arc<IpcHub>) {
                                         break;
                                     }
                                 }
+                                Ok(ClientCommand::AcousticSet {
+                                    enabled,
+                                    mode,
+                                    persisted,
+                                }) => {
+                                    let ok = hub
+                                        .ctrl_tx
+                                        .send(DaemonControl::AcousticSet {
+                                            enabled,
+                                            mode,
+                                            persisted,
+                                        })
+                                        .is_ok();
+                                    let ack = AckMessage {
+                                        v: PROTOCOL_VERSION,
+                                        msg_type: "ack",
+                                        cmd: "acoustic_set".into(),
+                                        ok,
+                                        error: None,
+                                        maintenance: None,
+                                    };
+                                    if write_json(&mut write_half, &ack).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(ClientCommand::AcousticCalibrateStart {
+                                    sound,
+                                    samples,
+                                    sustained,
+                                    append,
+                                }) => {
+                                    let ok = hub
+                                        .ctrl_tx
+                                        .send(DaemonControl::AcousticCalibrateStart {
+                                            sound,
+                                            samples,
+                                            sustained,
+                                            append,
+                                        })
+                                        .is_ok();
+                                    let ack = AckMessage {
+                                        v: PROTOCOL_VERSION,
+                                        msg_type: "ack",
+                                        cmd: "acoustic_calibrate_start".into(),
+                                        ok,
+                                        error: None,
+                                        maintenance: None,
+                                    };
+                                    if write_json(&mut write_half, &ack).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(ClientCommand::AcousticCalibrateCancel) => {
+                                    let ok = hub
+                                        .ctrl_tx
+                                        .send(DaemonControl::AcousticCalibrateCancel)
+                                        .is_ok();
+                                    let ack = AckMessage {
+                                        v: PROTOCOL_VERSION,
+                                        msg_type: "ack",
+                                        cmd: "acoustic_calibrate_cancel".into(),
+                                        ok,
+                                        error: None,
+                                        maintenance: None,
+                                    };
+                                    if write_json(&mut write_half, &ack).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(ClientCommand::InjectAcoustic { event }) => {
+                                    let ok = hub
+                                        .ctrl_tx
+                                        .send(DaemonControl::InjectAcoustic(event))
+                                        .is_ok();
+                                    let ack = AckMessage {
+                                        v: PROTOCOL_VERSION,
+                                        msg_type: "ack",
+                                        cmd: "inject_acoustic".into(),
+                                        ok,
+                                        error: None,
+                                        maintenance: None,
+                                    };
+                                    if write_json(&mut write_half, &ack).await.is_err() {
+                                        break;
+                                    }
+                                }
                                 Err(e) => {
                                     let ack = AckMessage {
                                         v: PROTOCOL_VERSION,
@@ -961,6 +1125,8 @@ mod tests {
         assert_eq!(v["connected"], false);
         assert_eq!(v["hands"]["enabled"], false);
         assert_eq!(v["hands"]["mode"], "desktop");
+        assert_eq!(v["acoustic"]["enabled"], false);
+        assert_eq!(v["acoustic"]["mode"], "desktop");
 
         // Send hands_set command
         w.write_all(b"{\"cmd\":\"hands_set\",\"enabled\":true,\"mode\":\"spatial\"}\n")
@@ -978,6 +1144,71 @@ mod tests {
                 enabled: Some(true),
                 mode: Some(HandsMode::Spatial)
             })
+        ));
+
+        // Send acoustic_set command
+        w.write_all(b"{\"cmd\":\"acoustic_set\",\"enabled\":true,\"mode\":\"desktop\"}\n")
+            .await
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let ack2: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(ack2["cmd"], "acoustic_set");
+        assert_eq!(ack2["ok"], true);
+        assert!(matches!(
+            ctrl_rx.try_recv(),
+            Ok(DaemonControl::AcousticSet {
+                enabled: Some(true),
+                mode: Some(AcousticMode::Desktop),
+                persisted: false,
+            })
+        ));
+
+        // Send inject_acoustic command
+        w.write_all(
+            b"{\"cmd\":\"inject_acoustic\",\"event\":{\"sound\":\"double_click\",\"confidence\":0.94}}\n",
+        )
+        .await
+        .unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let ack3: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(ack3["cmd"], "inject_acoustic");
+        assert_eq!(ack3["ok"], true);
+        assert!(matches!(
+            ctrl_rx.try_recv(),
+            Ok(DaemonControl::InjectAcoustic(ev)) if ev.sound == "double_click"
+        ));
+
+        // Send acoustic_calibrate_start & cancel commands
+        w.write_all(b"{\"cmd\":\"acoustic_calibrate_start\",\"sound\":\"pop\",\"samples\":10}\n")
+            .await
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let ack4: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(ack4["cmd"], "acoustic_calibrate_start");
+        assert_eq!(ack4["ok"], true);
+        assert!(matches!(
+            ctrl_rx.try_recv(),
+            Ok(DaemonControl::AcousticCalibrateStart {
+                sound,
+                samples: Some(10),
+                ..
+            }) if sound == "pop"
+        ));
+
+        w.write_all(b"{\"cmd\":\"acoustic_calibrate_cancel\"}\n")
+            .await
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let ack5: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(ack5["cmd"], "acoustic_calibrate_cancel");
+        assert_eq!(ack5["ok"], true);
+        assert!(matches!(
+            ctrl_rx.try_recv(),
+            Ok(DaemonControl::AcousticCalibrateCancel)
         ));
 
         let _ = shut_tx.send(true);

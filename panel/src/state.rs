@@ -8,12 +8,13 @@ use std::time::{Duration, Instant};
 use rune::{LiveRegion, TextEdit, Tx};
 
 use crate::model::{
-    Config, DeviceCapabilities, Display, FirmwareCheck, FirmwarePreflight, FirmwareStatus,
-    FirmwareVerify, Glasses, Hands, Live, Mode, Profiles, Sensitivity, on_off,
+    Acoustic, Config, DeviceCapabilities, Display, FirmwareCheck, FirmwarePreflight,
+    FirmwareStatus, FirmwareVerify, Glasses, Hands, Live, Mode, Profiles, Sensitivity,
+    human_sound_name, on_off,
 };
 use crate::system::{
     Answer, Command, DISPLAY, FirmwareJob, FirmwareReply, First, GLIDE, HIDDEN_HZ, HOLOS,
-    MOVING_HZ, QUIET_HZ, REPLUG, Source, System,
+    MOVING_HZ, QUIET_HZ, REPLUG, Source, System, TERMINAL_LAUNCH,
 };
 use crate::theme::{Look, Palette};
 
@@ -22,6 +23,7 @@ pub enum Tab {
     #[default]
     Glasses,
     Hands,
+    Acoustic,
     Desktop,
     Profiles,
     Automation,
@@ -29,13 +31,14 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Self; 6] =
-        [Self::Glasses, Self::Hands, Self::Desktop, Self::Profiles, Self::Automation, Self::Sensors];
+    pub const ALL: [Self; 7] =
+        [Self::Glasses, Self::Hands, Self::Acoustic, Self::Desktop, Self::Profiles, Self::Automation, Self::Sensors];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Glasses => "Glasses",
             Self::Hands => "Hands",
+            Self::Acoustic => "Acoustic",
             Self::Desktop => "Desktop",
             Self::Profiles => "Profiles",
             Self::Automation => "Automation",
@@ -48,6 +51,7 @@ impl Tab {
         Some(match name.trim().to_ascii_lowercase().as_str() {
             "glasses" | "optics" => Self::Glasses,
             "hands" | "gestures" | "camera" => Self::Hands,
+            "acoustic" | "sound" | "sounds" | "mic" | "voice" => Self::Acoustic,
             "desktop" | "display" | "parallax" => Self::Desktop,
             "profiles" | "profile" => Self::Profiles,
             "sense" | "automation" => Self::Automation,
@@ -63,25 +67,32 @@ pub struct Toast {
     until: f64,
 }
 
-/// What was last asked of the camera. It shows until the daemon says the same, but not for longer
-/// than [`Asked::PATIENCE`]: whether a camera is on must not be wishful.
+/// What was last asked of the camera or microphone. It shows until the daemon says the same,
+/// but not for longer than [`Asked::PATIENCE`]: whether a privacy sensor is on must not be wishful.
 #[derive(Default)]
 struct Asked {
     camera: Option<bool>,
     mode: Option<Mode>,
+    mic: Option<bool>,
+    acoustic_mode: Option<Mode>,
     since: Option<Instant>,
 }
 
 impl Asked {
     const PATIENCE: Duration = Duration::from_secs(2);
 
-    fn settle(&mut self, told: Option<&Hands>) {
+    fn settle(&mut self, told_hands: Option<&Hands>, told_acoustic: Option<&Acoustic>) {
         if self.since.is_some_and(|since| since.elapsed() > Self::PATIENCE) {
             *self = Self::default();
         }
-        let Some(told) = told else { return };
-        self.camera = self.camera.filter(|on| *on != told.enabled);
-        self.mode = self.mode.filter(|mode| mode.id() != told.mode);
+        if let Some(told) = told_hands {
+            self.camera = self.camera.filter(|on| *on != told.enabled);
+            self.mode = self.mode.filter(|mode| mode.id() != told.mode);
+        }
+        if let Some(told) = told_acoustic {
+            self.mic = self.mic.filter(|on| *on != told.enabled);
+            self.acoustic_mode = self.acoustic_mode.filter(|mode| mode.id() != told.mode);
+        }
     }
 }
 
@@ -192,13 +203,28 @@ impl State {
             live.as_ref().map(|l| {
                 let device = l.device.as_ref().map(|d| (&d.product, &d.brand, &d.transport, &d.capabilities));
                 let hands = l.hands.as_ref().map(|h| (h.enabled, &h.mode, h.active, h.sleeping, h.error.is_some()));
+                let acoustic = l.acoustic.as_ref().map(|a| {
+                    (
+                        a.enabled,
+                        &a.mode,
+                        a.active,
+                        a.error.is_some(),
+                        a.calibration.as_ref().map(|c| (&c.sound, &c.stage, c.collected)),
+                    )
+                });
                 let maint = l.maintenance.as_ref().map(|m| (m.active, &m.phase, &m.session_id));
-                (l.connected, &l.worn.state, device, hands, maint)
+                (l.connected, &l.worn.state, device, hands, acoustic, maint)
             })
         }
-        let before = (self.camera_on(), self.hands_mode(), self.in_maintenance());
+        let before = (
+            self.camera_on(),
+            self.hands_mode(),
+            self.mic_on(),
+            self.acoustic_mode(),
+            self.in_maintenance(),
+        );
         let changed = match self.tab {
-            Tab::Sensors | Tab::Hands => self.live != live,
+            Tab::Sensors | Tab::Hands | Tab::Acoustic => self.live != live,
             _ => shown(&self.live) != shown(&live),
         };
         if live.is_none() {
@@ -208,8 +234,18 @@ impl State {
         if self.in_maintenance() {
             self.fw_open = true;
         }
-        self.asked.settle(self.live.as_ref().and_then(|l| l.hands.as_ref()));
-        (changed || before != (self.camera_on(), self.hands_mode(), self.in_maintenance())) && !self.hidden
+        self.asked.settle(
+            self.live.as_ref().and_then(|l| l.hands.as_ref()),
+            self.live.as_ref().and_then(|l| l.acoustic.as_ref()),
+        );
+        let after = (
+            self.camera_on(),
+            self.hands_mode(),
+            self.mic_on(),
+            self.acoustic_mode(),
+            self.in_maintenance(),
+        );
+        (changed || before != after) && !self.hidden
     }
 
     pub fn set_palette(&mut self, palette: Palette, tx: &mut Tx) -> bool {
@@ -287,7 +323,7 @@ impl State {
         if let Out::System(system) = &self.out {
             system.set_rate(match (self.hidden, self.tab) {
                 (true, _) => HIDDEN_HZ,
-                (false, Tab::Sensors | Tab::Hands) => MOVING_HZ,
+                (false, Tab::Sensors | Tab::Hands | Tab::Acoustic) => MOVING_HZ,
                 _ => QUIET_HZ,
             });
         }
@@ -343,6 +379,17 @@ impl State {
         let told = || self.hands().and_then(|h| Mode::named(&h.mode));
         let saved = || self.config.as_ref()?.text("hands.mode").and_then(Mode::named);
         self.asked.mode.or_else(told).or_else(saved)
+    }
+    pub fn acoustic(&self) -> Option<&Acoustic> {
+        self.live.as_ref()?.acoustic.as_ref()
+    }
+    pub fn mic_on(&self) -> Option<bool> {
+        self.asked.mic.or_else(|| self.acoustic().map(|a| a.enabled)).or_else(|| self.flag("acoustic.enabled"))
+    }
+    pub fn acoustic_mode(&self) -> Option<Mode> {
+        let told = || self.acoustic().and_then(|a| Mode::named(&a.mode));
+        let saved = || self.config.as_ref()?.text("acoustic.mode").and_then(Mode::named);
+        self.asked.acoustic_mode.or_else(told).or_else(saved)
     }
     pub fn flag(&self, key: &str) -> Option<bool> {
         self.config.as_ref()?.flag(key)
@@ -513,6 +560,43 @@ impl State {
         self.asked.mode = Some(mode);
         self.asked.since = Some(Instant::now());
         self.run(Command::new(HOLOS, &["hands", "mode", mode.id(), "--save"], &[Source::Config]));
+    }
+    pub fn set_mic(&mut self, on: bool) {
+        if let Some(c) = &mut self.config {
+            c.assume("acoustic.enabled", on);
+        }
+        self.asked.mic = Some(on);
+        self.asked.since = Some(Instant::now());
+        self.run(Command::new(HOLOS, &["acoustic", on_off(on), "--save"], &[Source::Config]));
+    }
+    pub fn set_acoustic_mode(&mut self, mode: Mode) {
+        if let Some(c) = &mut self.config {
+            c.assume("acoustic.mode", mode.id());
+        }
+        self.asked.acoustic_mode = Some(mode);
+        self.asked.since = Some(Instant::now());
+        self.run(Command::new(HOLOS, &["acoustic", "mode", mode.id(), "--save"], &[Source::Config]));
+    }
+    /// Minimum dB above the adaptive noise floor before a sound opens the VAD gate.
+    pub fn set_vad_snr(&mut self, db: f32, done: bool) {
+        self.slide("acoustic.vad_snr_db", (db as f64 * 2.0).round() / 2.0, done);
+    }
+    /// Maximum gap (ms) between two tongue clicks to fire `double_click`.
+    pub fn set_double_click_gap(&mut self, ms: f32, done: bool) {
+        self.slide("acoustic.double_click_window_ms", ((ms / 10.0).round() * 10.0) as f64, done);
+    }
+    pub fn launch_acoustic_test(&mut self) {
+        self.run(Command::new(TERMINAL_LAUNCH, &["holos acoustic test --local"], &[]).detached());
+    }
+    pub fn start_calibration(&mut self, sound: &str) {
+        self.run(Command::new(HOLOS, &["acoustic", "calibrate", "start", sound], &[]));
+    }
+    pub fn cancel_calibration(&mut self) {
+        self.run(Command::new(HOLOS, &["acoustic", "calibrate", "cancel"], &[]));
+    }
+    pub fn clear_calibration(&mut self, sound: &str) {
+        let done = format!("Cleared {}", human_sound_name(sound));
+        self.run(Command::new(HOLOS, &["acoustic", "profile", "delete", sound], &[]).done(done));
     }
     pub fn fetch_models(&mut self) {
         if !self.downloading {

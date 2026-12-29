@@ -235,8 +235,9 @@ fn a_command_that_failed_puts_the_control_back() {
 #[test]
 fn keys_switch_pages() {
     let mut rt = panel(scenes::worn(Tab::Glasses));
-    for (digit, tab) in ['2', '3', '4', '5', '6', '1'].into_iter().zip([
+    for (digit, tab) in ['2', '3', '4', '5', '6', '7', '1'].into_iter().zip([
         Tab::Hands,
+        Tab::Acoustic,
         Tab::Desktop,
         Tab::Profiles,
         Tab::Automation,
@@ -246,7 +247,7 @@ fn keys_switch_pages() {
         key(&mut rt, Key::Command(digit));
         assert_eq!(rt.state.tab, tab);
     }
-    key(&mut rt, Key::Command('7'));
+    key(&mut rt, Key::Command('8'));
     assert_eq!(rt.state.tab, Tab::Glasses);
     rt.click_by_role("tab", "Sensors");
     assert_eq!(rt.state.tab, Tab::Sensors);
@@ -509,8 +510,13 @@ fn holos_is_itself_without_glasses() {
     assert_eq!(identity(scenes::with_hands(scenes::unplugged(tab), broken)), "Holos: Hands not working");
     let mut old = scenes::unplugged(tab);
     old.live.as_mut().unwrap().hands = None;
+    old.live.as_mut().unwrap().acoustic = None;
     old.config = None;
     assert_eq!(identity(old), "Holos: Not connected");
+    assert_eq!(
+        identity(scenes::with_acoustic(scenes::unplugged(tab), scenes::mic(json!({})))),
+        "Holos: Acoustic active"
+    );
     let mut stopped = scenes::unplugged(tab);
     stopped.live = None;
     assert_eq!(identity(stopped), "Holos: Daemon not running");
@@ -629,4 +635,64 @@ fn hands_view_reports_real_device_rate_and_external_source() {
     let external = seeing(hands);
     assert_eq!(external.state.camera_on(), Some(false));
     view_says(&external, "One hand: Pinch Drag");
+}
+
+#[test]
+fn acoustic_triggers_are_set_up_with_or_without_glasses() {
+    let controls = [
+        ("listening", "switch", "Acoustic triggers", "holos acoustic on --save"),
+        ("listening", "switch", "Acoustic triggers", "holos acoustic off --save"),
+        ("mode", "radio", "Spatial", "holos acoustic mode spatial --save"),
+        ("mode", "radio", "Passthrough", "holos acoustic mode passthrough --save"),
+        ("mode", "radio", "Desktop", "holos acoustic mode desktop --save"),
+        ("typing-guard", "switch", "Keyboard typing guard", "holos config set acoustic.typing_guard false"),
+        ("speech-guard", "switch", "Speech & cough rejection", "holos config set acoustic.speech_guard false"),
+        ("builtin-detectors", "switch", "Built-in sound detectors", "holos config set acoustic.builtin_detectors false"),
+        ("double-click-action", "radio", "Former", "holos config set acoustic.preset.double_click former"),
+        ("pop-action", "radio", "Play / Pause", "holos config set acoustic.preset.pop play_pause"),
+        (
+            "source",
+            "button",
+            "Live test",
+            "omarchy-launch-floating-terminal-with-presentation holos acoustic test --local",
+        ),
+        ("cal-click", "button", "Train", "holos acoustic calibrate start click"),
+        ("cal-pop", "button", "Train", "holos acoustic calibrate start pop"),
+        ("cal-keyboard", "button", "Train", "holos acoustic calibrate start keyboard"),
+        ("cal-hiss", "button", "Train", "holos acoustic calibrate start hiss"),
+    ];
+    for s in [scenes::worn(Tab::Acoustic), scenes::unplugged(Tab::Acoustic)] {
+        let mut rt = panel(s);
+        for (within, role, name, command) in controls {
+            rt.click_by_role_in(within, role, name);
+            assert_eq!(sent(&mut rt), [command], "{name}");
+        }
+    }
+
+    // Active calibration exposes Cancel in both the banner and the active row, and trained sounds expose Clear.
+    let mut cal_state = scenes::blank();
+    scenes::ALL
+        .iter()
+        .find(|(n, _)| *n == "acoustic-calibrating")
+        .unwrap()
+        .1(&mut cal_state);
+    let mut rt_cal = panel(cal_state);
+    rt_cal.click_by_role_in("calibrating-banner", "button", "Cancel");
+    assert_eq!(sent(&mut rt_cal), ["holos acoustic calibrate cancel"]);
+
+    let mut active_state = scenes::blank();
+    scenes::ALL
+        .iter()
+        .find(|(n, _)| *n == "acoustic-active")
+        .unwrap()
+        .1(&mut active_state);
+    let mut rt_act = panel(active_state);
+    rt_act.click_by_role_in("cal-click", "button", "Clear Tongue click");
+    assert_eq!(sent(&mut rt_act), ["holos acoustic profile delete click"]);
+
+    // Disconnected daemon must never falsely claim the microphone is off and private.
+    let mut offline = scenes::unplugged(Tab::Acoustic);
+    offline.live = None;
+    let rt = panel(offline);
+    assert!(rt.find_by_role("img", "Microphone state unknown").is_ok());
 }

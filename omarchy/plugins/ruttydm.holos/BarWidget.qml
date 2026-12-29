@@ -19,7 +19,7 @@ Panel {
   moduleName: "ruttydm.holos"
   ipcTarget: "ruttydm.holos"
 
-  property var info: ({ connected: false, handsEnabled: false, handsActive: false, handsMode: "desktop", handsModelsReady: true })
+  property var info: ({ connected: false, handsEnabled: false, handsActive: false, handsMode: "desktop", handsModelsReady: true, acousticEnabled: false, acousticActive: false, acousticMode: "desktop" })
   property var hw: ({ connected: false })
   property bool parallaxEnabled: false
   property var profileList: []
@@ -35,6 +35,9 @@ Panel {
   readonly property bool handsActive: info.handsActive === true
   readonly property string handsMode: info.handsMode || "desktop"
   readonly property bool handsModelsReady: info.handsModelsReady !== false
+  readonly property bool acousticEnabled: info.acousticEnabled === true
+  readonly property bool acousticActive: info.acousticActive === true
+  readonly property string acousticMode: info.acousticMode || "desktop"
 
   readonly property var rates: info.rates || []
   readonly property int maxRate: rates.length > 0 ? rates[0] : 0
@@ -113,6 +116,14 @@ Panel {
 
   function setHandsMode(mode) {
     runHolos(["hands", "mode", mode], "status")
+  }
+
+  function setAcousticEnabled(on) {
+    runHolos(["acoustic", on ? "on" : "off"], "status")
+  }
+
+  function setAcousticMode(mode) {
+    runHolos(["acoustic", "mode", mode], "status")
   }
 
   function setHw(setting, val) {
@@ -354,12 +365,17 @@ Panel {
         // Compatibility with daemons that sent only a detail string.
         watchedHands = null
         refresh()
-      } else if (["maintenance_changed", "connected", "disconnected", "config_reloaded"].indexOf(msg.event) !== -1) {
+      } else if (["maintenance_changed", "acoustic_state_changed", "connected", "disconnected", "config_reloaded"].indexOf(msg.event) !== -1) {
         refresh()
       }
     } else if (msg.type === "state") {
       var patch = { maintenance: !!(msg.maintenance && msg.maintenance.active === true) }
       if (msg.worn && typeof msg.worn.state === "string") patch.worn = msg.worn.state
+      if (msg.acoustic && typeof msg.acoustic === "object") {
+        patch.acousticEnabled = msg.acoustic.enabled === true
+        patch.acousticActive = msg.acoustic.active === true
+        if (typeof msg.acoustic.mode === "string") patch.acousticMode = msg.acoustic.mode
+      }
       optimistic(patch)
     }
   }
@@ -468,7 +484,7 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    active: root.opened || root.handsEnabled
+    active: root.opened || root.handsEnabled || root.acousticEnabled
     iconComponent: Component {
       HolosMark {
         width: 64
@@ -488,6 +504,10 @@ Panel {
       + (root.handsEnabled
           ? strings.t("tooltip.handsOn").arg(root.plainText(root.handsMode))
           : strings.t("tooltip.handsOff"))
+      + " · "
+      + (root.acousticEnabled
+          ? strings.t("tooltip.acousticOn").arg(root.plainText(root.acousticMode))
+          : strings.t("tooltip.acousticOff"))
       + "\n"
       + (root.connected ? strings.t("rightClick.glasses") : strings.t("rightClick.standalone"))
     )
@@ -773,6 +793,70 @@ Panel {
               horizontalPadding: Style.space(10)
               verticalPadding: Style.space(5)
               onClicked: root.runHolos(["hands", "setup"], "status")
+            }
+          }
+
+          // ---- Acoustic Triggers (ALWAYS available: bare laptop OR with AR glasses) ----
+          PanelSeparator { foreground: root.fg }
+
+          Column {
+            width: parent.width
+            spacing: Style.space(8)
+
+            RowLayout {
+              width: parent.width
+              PanelSectionHeader {
+                text: strings.t("section.acoustic")
+                foreground: root.fg
+                Layout.alignment: Qt.AlignVCenter
+              }
+              Item { Layout.fillWidth: true }
+              Button {
+                text: strings.t("acoustic.configure")
+                foreground: root.fg
+                fontFamily: Style.font.family
+                fontSize: Style.font.caption
+                bordered: false
+                horizontalPadding: Style.space(6)
+                verticalPadding: Style.space(2)
+                onClicked: root.openControlPanel("acoustic")
+              }
+            }
+
+            Toggle {
+              width: parent.width
+              label: strings.t("acoustic.toggle")
+              description: root.acousticActive
+                ? strings.t("acoustic.toggle.descOn")
+                : (root.acousticEnabled ? strings.t("acoustic.toggle.descWarn") : strings.t("acoustic.toggle.descOff"))
+              foreground: root.fg
+              accent: root.accent
+              checked: root.acousticEnabled
+              onClicked: root.setAcousticEnabled(!root.acousticEnabled)
+            }
+
+            Text {
+              visible: root.acousticEnabled
+              textFormat: Text.PlainText
+              text: strings.t("acoustic.mode")
+              color: root.dim
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+            }
+
+            ButtonGroup {
+              visible: root.acousticEnabled
+              foreground: root.fg
+              accent: root.accent
+              background: Commons.Color.popups.background
+              focusable: false
+              options: [
+                { value: "desktop", label: strings.t("hands.mode.desktop") },
+                { value: "spatial", label: strings.t("hands.mode.spatial") },
+                { value: "passthrough", label: strings.t("hands.mode.passthrough") }
+              ]
+              value: root.acousticMode
+              onChanged: function(v) { root.setAcousticMode(v) }
             }
           }
 

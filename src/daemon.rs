@@ -10,6 +10,7 @@
 //!   (`xreal_air`, `viture`, `rokid`, `rayneo`) through the same fusion, worn-detection, IPC,
 //!   and desktop action pipeline.
 
+use crate::acoustic::{AcousticManager, AcousticUpdate};
 use crate::actions::{
     AudioManager, IdleManager, ParallaxManager, run_disconnect_cleanup, run_initial_worn_actions,
     run_put_on_actions, run_take_off_actions,
@@ -75,10 +76,33 @@ pub async fn run_daemon(mut cfg: AppConfig, config_path: Option<PathBuf>) -> Res
     let init_hands = hands_mgr.sync_config(cfg.hands.clone()).await;
     hub.update_hands(init_hands, false, false);
 
+    // Standalone + AR acoustic trigger engine (opens mic ONLY if `cfg.acoustic.enabled == true`).
+    let (acoustic_mgr, mut acoustic_rx) = AcousticManager::new(cfg.acoustic.clone());
+    let init_acoustic = acoustic_mgr.sync_config(cfg.acoustic.clone()).await;
+    hub.update_acoustic(init_acoustic, false, false);
+
+    // Forward acoustic updates continuously into the IPC hub regardless of glasses connection.
+    let acoustic_hub = hub.clone();
+    let acoustic_connected_flag = glasses_connected.clone();
+    let mut acoustic_shut = shut_rx.clone();
+    let acoustic_forwarder = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = acoustic_shut.changed() => {
+                    if *acoustic_shut.borrow() {
+                        break;
+                    }
+                }
+                Some(upd) = acoustic_rx.recv() => {
+                    publish_acoustic_update(&acoustic_hub, &acoustic_connected_flag, upd);
+                }
+            }
+        }
+    });
     let server_handle = tokio::spawn(serve_socket(listener, hub.clone(), shut_rx.clone()));
 
     eprintln!(
-        "holos: listening on {} (multi-brand AR glasses + standalone hand tracking ready)",
+        "holos: listening on {} (multi-brand AR glasses + hands + acoustic triggers ready)",
         sock_path.display()
     );
 
@@ -127,6 +151,7 @@ pub async fn run_daemon(mut cfg: AppConfig, config_path: Option<PathBuf>) -> Res
                 &audio,
                 &parallax,
                 &hands_mgr,
+                &acoustic_mgr,
                 &hub,
                 &glasses_connected,
                 &mut active_maintenance,
@@ -160,6 +185,7 @@ pub async fn run_daemon(mut cfg: AppConfig, config_path: Option<PathBuf>) -> Res
                         &audio,
                         &parallax,
                         &hands_mgr,
+                        &acoustic_mgr,
                         &hub,
                         &glasses_connected,
                         &mut active_maintenance,
@@ -225,6 +251,7 @@ pub async fn run_daemon(mut cfg: AppConfig, config_path: Option<PathBuf>) -> Res
                     &audio,
                     &parallax,
                     &hands_mgr,
+                    &acoustic_mgr,
                     &glasses_connected,
                     &mut active_maintenance,
                     &mut ctrl_rx,
@@ -294,6 +321,7 @@ pub async fn run_daemon(mut cfg: AppConfig, config_path: Option<PathBuf>) -> Res
                 &audio,
                 &parallax,
                 &hands_mgr,
+                &acoustic_mgr,
                 &glasses_connected,
                 &mut active_maintenance,
                 &mut ctrl_rx,
@@ -352,7 +380,7 @@ pub async fn run_daemon(mut cfg: AppConfig, config_path: Option<PathBuf>) -> Res
                 _ = netlink.wait_event() => {}
                 _ = uevent.wait_event() => {}
                 Some(cmd) = ctrl_rx.recv() => {
-                    if let Some(req) = handle_control_command(cmd, &mut cfg, config_path.as_deref(), &idle, &audio, &parallax, &hands_mgr, &hub, &glasses_connected, &mut active_maintenance, None, None).await {
+                    if let Some(req) = handle_control_command(cmd, &mut cfg, config_path.as_deref(), &idle, &audio, &parallax, &hands_mgr, &acoustic_mgr, &hub, &glasses_connected, &mut active_maintenance, None, None).await {
                         enter_maintenance(req, &idle, &parallax, &hub, &glasses_connected, &mut active_maintenance).await;
                     }
                 }
@@ -369,7 +397,7 @@ pub async fn run_daemon(mut cfg: AppConfig, config_path: Option<PathBuf>) -> Res
                 _ = netlink.wait_event() => {}
                 _ = uevent.wait_event() => {}
                 Some(cmd) = ctrl_rx.recv() => {
-                    if let Some(req) = handle_control_command(cmd, &mut cfg, config_path.as_deref(), &idle, &audio, &parallax, &hands_mgr, &hub, &glasses_connected, &mut active_maintenance, None, None).await {
+                    if let Some(req) = handle_control_command(cmd, &mut cfg, config_path.as_deref(), &idle, &audio, &parallax, &hands_mgr, &acoustic_mgr, &hub, &glasses_connected, &mut active_maintenance, None, None).await {
                         enter_maintenance(req, &idle, &parallax, &hub, &glasses_connected, &mut active_maintenance).await;
                     }
                 }
@@ -378,11 +406,13 @@ pub async fn run_daemon(mut cfg: AppConfig, config_path: Option<PathBuf>) -> Res
     }
 
     hands_mgr.stop_camera().await;
+    acoustic_mgr.stop_capture().await;
     parallax.stop().await;
     if idle.release().await {
         eprintln!("holos: released idle inhibit on shutdown");
     }
     let _ = shut_tx.send(true);
+    let _ = acoustic_forwarder.await;
     let _ = server_handle.await;
     eprintln!("holos: shutdown complete");
     Ok(())
@@ -452,6 +482,25 @@ async fn enter_maintenance(
     let _ = req.reply.send(Ok(status));
 }
 
+fn publish_acoustic_update(hub: &Arc<IpcHub>, glasses_connected: &AtomicBool, upd: AcousticUpdate) {
+    let connected = glasses_connected.load(Ordering::Relaxed);
+    let immediate = upd.immediate || upd.snapshot.error.is_some() || upd.triggered_label.is_some();
+    hub.update_acoustic(upd.snapshot, true, immediate);
+    if let Some(label) = upd.triggered_label {
+        let detail = match upd.action_ran {
+            Some(act) => format!("{label}:{act}"),
+            None => label,
+        };
+        hub.emit_event(EventMessage::new(
+            "acoustic_triggered",
+            connected,
+            None,
+            None,
+            Some(detail),
+        ));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_control_command(
     cmd: DaemonControl,
@@ -461,6 +510,7 @@ async fn handle_control_command(
     audio: &Arc<AudioManager>,
     parallax: &Arc<ParallaxManager>,
     hands_mgr: &Arc<HandsManager>,
+    acoustic_mgr: &Arc<AcousticManager>,
     hub: &Arc<IpcHub>,
     glasses_connected: &AtomicBool,
     active_maintenance: &mut Option<MaintenanceStatus>,
@@ -499,6 +549,7 @@ async fn handle_control_command(
                 audio,
                 parallax,
                 hands_mgr,
+                acoustic_mgr,
                 hub,
                 worn,
                 active_maintenance.is_some(),
@@ -572,6 +623,69 @@ async fn handle_control_command(
             let _ = reply.send(Ok(()));
             None
         }
+        DaemonControl::AcousticSet {
+            enabled,
+            mode,
+            persisted,
+        } => {
+            if let Some(en) = enabled {
+                cfg.acoustic.enabled = en;
+            }
+            if let Some(m) = mode {
+                cfg.acoustic.mode = m;
+            }
+            let snap = acoustic_mgr.set_runtime(enabled, mode, persisted).await;
+            let detail = format!("enabled={} mode={}", snap.enabled, snap.mode.as_str());
+            hub.update_acoustic(snap, true, true);
+            hub.emit_event(EventMessage::new(
+                "acoustic_state_changed",
+                connected,
+                None,
+                None,
+                Some(detail),
+            ));
+            None
+        }
+        DaemonControl::AcousticCalibrateStart {
+            sound,
+            samples,
+            sustained,
+            append,
+        } => {
+            let snap = acoustic_mgr
+                .start_calibration(sound, samples, sustained, append)
+                .await;
+            let detail = snap
+                .calibration
+                .as_ref()
+                .map(|c| format!("start:{}", c.sound));
+            hub.update_acoustic(snap, true, true);
+            hub.emit_event(EventMessage::new(
+                "acoustic_calibration",
+                connected,
+                None,
+                None,
+                detail,
+            ));
+            None
+        }
+        DaemonControl::AcousticCalibrateCancel => {
+            let snap = acoustic_mgr.cancel_calibration().await;
+            hub.update_acoustic(snap, true, true);
+            hub.emit_event(EventMessage::new(
+                "acoustic_calibration",
+                connected,
+                None,
+                None,
+                Some("cancelled".into()),
+            ));
+            None
+        }
+        DaemonControl::InjectAcoustic(event) => {
+            let upd = acoustic_mgr.inject_event(event, now_unix_ms()).await;
+            publish_acoustic_update(hub, glasses_connected, upd);
+            None
+        }
     }
 }
 
@@ -595,6 +709,7 @@ async fn reload_config_in_place(
     audio: &Arc<AudioManager>,
     parallax: &Arc<ParallaxManager>,
     hands_mgr: &Arc<HandsManager>,
+    acoustic_mgr: &Arc<AcousticManager>,
     hub: &Arc<IpcHub>,
     worn: Option<&mut WornDetector>,
     in_maintenance: bool,
@@ -614,10 +729,14 @@ async fn reload_config_in_place(
                 parallax.sync(&next.parallax, connected).await;
             }
             let hands_snap = hands_mgr.sync_disk_config(next.hands.clone()).await;
+            let acoustic_snap = acoustic_mgr.sync_disk_config(next.acoustic.clone()).await;
             let mut next = next;
             next.hands.enabled = hands_snap.enabled;
             next.hands.mode = hands_snap.mode;
+            next.acoustic.enabled = acoustic_snap.enabled;
+            next.acoustic.mode = acoustic_snap.mode;
             hub.update_hands(hands_snap, true, true);
+            hub.update_acoustic(acoustic_snap, true, true);
             let (prev_audio, next_audio) = audio.update_config(next.audio.clone());
             if !in_maintenance && !prev_audio && next_audio && currently_worn {
                 let audio_clone = audio.clone();
@@ -659,6 +778,7 @@ async fn run_x1_tcp_session(
     audio: &Arc<AudioManager>,
     parallax: &Arc<ParallaxManager>,
     hands_mgr: &Arc<HandsManager>,
+    acoustic_mgr: &Arc<AcousticManager>,
     glasses_connected: &AtomicBool,
     active_maintenance: &mut Option<MaintenanceStatus>,
     ctrl_rx: &mut mpsc::UnboundedReceiver<DaemonControl>,
@@ -729,6 +849,7 @@ async fn run_x1_tcp_session(
                 audio,
                 parallax,
                 hands_mgr,
+                acoustic_mgr,
                 hub,
                 glasses_connected,
                 active_maintenance,
@@ -763,6 +884,7 @@ async fn run_x1_tcp_session(
                     audio,
                     parallax,
                     hands_mgr,
+                    acoustic_mgr,
                     hub,
                     glasses_connected,
                     active_maintenance,
@@ -868,6 +990,7 @@ async fn run_hid_session(
     audio: &Arc<AudioManager>,
     parallax: &Arc<ParallaxManager>,
     hands_mgr: &Arc<HandsManager>,
+    acoustic_mgr: &Arc<AcousticManager>,
     glasses_connected: &AtomicBool,
     active_maintenance: &mut Option<MaintenanceStatus>,
     ctrl_rx: &mut mpsc::UnboundedReceiver<DaemonControl>,
@@ -943,13 +1066,16 @@ async fn run_hid_session(
                 let broadcast_interval = Duration::from_secs_f64(1.0 / hub.effective_broadcast_hz());
                 if dirty || last_publish.elapsed() >= broadcast_interval {
                     last_publish = Instant::now();
-                    hub.update_glasses(|state| {
-                        state.ts_ms = now_ms;
-                        state.connected = true;
-                        state.device = Some(make_device(measured_hz));
-                        state.worn = worn.snapshot();
-                        state.pose = Some(PoseSnapshot::from_fused(fused, s.mag_ut));
-                    }, dirty);
+                    hub.update_glasses(
+                        |state| {
+                            state.ts_ms = now_ms;
+                            state.connected = true;
+                            state.device = Some(make_device(measured_hz));
+                            state.worn = worn.snapshot();
+                            state.pose = Some(PoseSnapshot::from_fused(fused, s.mag_ut));
+                        },
+                        dirty,
+                    );
                 }
             }
             Some(cmd) = ctrl_rx.recv() => {
@@ -961,6 +1087,7 @@ async fn run_hid_session(
                     audio,
                     parallax,
                     hands_mgr,
+                    acoustic_mgr,
                     hub,
                     glasses_connected,
                     active_maintenance,
@@ -1164,10 +1291,12 @@ mod tests {
         cfg.audio.follow_me = false;
         cfg.parallax.enabled = false;
         cfg.hands.enabled = false;
+        cfg.acoustic.enabled = false;
 
         let (hub, mut ctrl_rx) = IpcHub::new(60.0);
         let glasses_connected = Arc::new(AtomicBool::new(true));
         let (hands_mgr, _hands_rx) = HandsManager::new(cfg.hands.clone(), glasses_connected.clone());
+        let (acoustic_mgr, _acoustic_rx) = AcousticManager::new(cfg.acoustic.clone());
         let idle = Arc::new(IdleManager::with_marker_path(
             cfg.idle.clone(),
             std::env::temp_dir().join(format!("holos-e2e-{}.idle", std::process::id())),
@@ -1215,6 +1344,7 @@ mod tests {
                 &audio,
                 &parallax,
                 &hands_mgr,
+                &acoustic_mgr,
                 &glasses_connected,
                 &mut active_maint,
                 &mut ctrl_rx,
@@ -1284,6 +1414,7 @@ mod tests {
         let (hub, mut ctrl_rx) = IpcHub::new(30.0);
         let glasses_connected = Arc::new(AtomicBool::new(true));
         let (hands_mgr, _hands_rx) = HandsManager::new(cfg.hands.clone(), glasses_connected.clone());
+        let (acoustic_mgr, _acoustic_rx) = AcousticManager::new(cfg.acoustic.clone());
         let idle = Arc::new(IdleManager::new(cfg.idle.clone()));
         let audio = Arc::new(AudioManager::new(cfg.audio.clone()));
         let parallax = Arc::new(ParallaxManager::with_marker_path(
@@ -1318,6 +1449,7 @@ mod tests {
                 &audio,
                 &session_parallax,
                 &hands_mgr,
+                &acoustic_mgr,
                 &session_flag,
                 &mut active_maint,
                 &mut ctrl_rx,

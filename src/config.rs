@@ -1,6 +1,7 @@
 //! Configuration loader (`~/.config/holos/config.toml`, with seamless fallback to
 //! `~/.config/xreal-sense/config.toml`) and live dotted-key mutation.
 
+use crate::acoustic::{AcousticConfig, AcousticMode};
 use crate::discovery::DEFAULT_IMU_PORT;
 use crate::fusion::FusionConfig;
 use crate::hands::{HandsConfig, HandsMode};
@@ -21,6 +22,7 @@ pub struct AppConfig {
     pub glasses_control: GlassesControlConfig,
     pub parallax: ParallaxConfig,
     pub hands: HandsConfig,
+    pub acoustic: AcousticConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -477,6 +479,101 @@ impl AppConfig {
                     }
                 }
             }
+            // Acoustic trigger engine keys
+            "acoustic.enabled" => self.acoustic.enabled = parse_bool(value)?,
+            "acoustic.mode" => {
+                self.acoustic.mode = AcousticMode::parse_str(value).ok_or_else(|| {
+                    "acoustic.mode must be desktop, spatial, or passthrough".to_string()
+                })?;
+            }
+            "acoustic.device" => self.acoustic.device = value.trim().to_string(),
+            "acoustic.vad_snr_db" => self.acoustic.vad_snr_db = parse_f64(value)?.clamp(4.0, 30.0),
+            "acoustic.min_db" => self.acoustic.min_db = parse_f64(value)?.clamp(-80.0, -15.0),
+            "acoustic.confidence_threshold" => {
+                self.acoustic.confidence_threshold = parse_f64(value)?.clamp(0.30, 0.95)
+            }
+            "acoustic.cooldown_ms" => {
+                self.acoustic.cooldown_ms = parse_u64(value)?.clamp(60, 2000)
+            }
+            "acoustic.double_click_window_ms" => {
+                self.acoustic.double_click_window_ms = parse_u64(value)?.clamp(160, 750)
+            }
+            "acoustic.double_click_defer_single" => {
+                self.acoustic.double_click_defer_single = parse_bool(value)?
+            }
+            "acoustic.hold_onset_ms" => {
+                self.acoustic.hold_onset_ms = parse_u64(value)?.clamp(40, 400)
+            }
+            "acoustic.hold_release_ms" => {
+                self.acoustic.hold_release_ms = parse_u64(value)?.clamp(30, 300)
+            }
+            "acoustic.typing_guard" => self.acoustic.typing_guard = parse_bool(value)?,
+            "acoustic.speech_guard" => self.acoustic.speech_guard = parse_bool(value)?,
+            "acoustic.builtin_detectors" => self.acoustic.builtin_detectors = parse_bool(value)?,
+            "acoustic.preset.double_click" => match value.trim().to_ascii_lowercase().as_str() {
+                "next" | "workspace_next" => {
+                    self.acoustic.desktop_bindings.double_click = vec![
+                        "hyprctl".into(),
+                        "dispatch".into(),
+                        "hl.dsp.focus({ workspace = \"m+1\" })".into(),
+                    ];
+                }
+                "former" | "previous_per_monitor" | "toggle" => {
+                    self.acoustic.desktop_bindings.double_click = vec![
+                        "hyprctl".into(),
+                        "dispatch".into(),
+                        "hl.dsp.focus({ workspace = \"previous_per_monitor\" })".into(),
+                    ];
+                }
+                "prev" | "workspace_prev" => {
+                    self.acoustic.desktop_bindings.double_click = vec![
+                        "hyprctl".into(),
+                        "dispatch".into(),
+                        "hl.dsp.focus({ workspace = \"m-1\" })".into(),
+                    ];
+                }
+                "off" | "none" => {
+                    self.acoustic.desktop_bindings.double_click.clear();
+                }
+                _ => {
+                    return Err(
+                        "acoustic.preset.double_click must be next, former, prev, or off".into(),
+                    );
+                }
+            },
+            "acoustic.preset.pop" => match value.trim().to_ascii_lowercase().as_str() {
+                "pause" | "media_pause" => {
+                    self.acoustic.desktop_bindings.pop = vec![
+                        "omarchy-shell".into(),
+                        "-q".into(),
+                        "media".into(),
+                        "pause".into(),
+                    ];
+                }
+                "play_pause" | "playpause" => {
+                    self.acoustic.desktop_bindings.pop = vec![
+                        "omarchy-shell".into(),
+                        "-q".into(),
+                        "media".into(),
+                        "playPause".into(),
+                    ];
+                }
+                "scratchpad" => {
+                    self.acoustic.desktop_bindings.pop = vec![
+                        "hyprctl".into(),
+                        "dispatch".into(),
+                        "hl.dsp.workspace.toggle_special(\"scratchpad\")".into(),
+                    ];
+                }
+                "off" | "none" => {
+                    self.acoustic.desktop_bindings.pop.clear();
+                }
+                _ => {
+                    return Err(
+                        "acoustic.preset.pop must be pause, play_pause, scratchpad, or off".into(),
+                    );
+                }
+            },
             other => return Err(format!("unknown config key '{other}'")),
         }
         Ok(())
@@ -509,6 +606,10 @@ lock_screen = false
         assert!(!cfg.parallax.enabled);
         assert!(!cfg.hands.enabled);
         assert_eq!(cfg.hands.mode, HandsMode::Desktop);
+        assert!(!cfg.acoustic.enabled);
+        assert_eq!(cfg.acoustic.mode, AcousticMode::Desktop);
+        assert!(cfg.acoustic.typing_guard);
+        assert!(cfg.acoustic.speech_guard);
     }
 
     #[test]
@@ -524,5 +625,32 @@ lock_screen = false
         assert!((cfg.hands.keyboard_guard_y - 0.82).abs() < 1e-6);
         assert_eq!(cfg.hands.desktop_bindings.wrist_dial, "volume");
         assert!(cfg.set_key("hands.mode", "invalid").is_err());
+
+        cfg.set_key("acoustic.enabled", "true").unwrap();
+        cfg.set_key("acoustic.mode", "spatial").unwrap();
+        cfg.set_key("acoustic.vad_snr_db", "14.5").unwrap();
+        cfg.set_key("acoustic.typing_guard", "false").unwrap();
+        assert!(cfg.acoustic.enabled);
+        assert_eq!(cfg.acoustic.mode, AcousticMode::Spatial);
+        assert!((cfg.acoustic.vad_snr_db - 14.5).abs() < 1e-6);
+        assert!(!cfg.acoustic.typing_guard);
+        assert!(cfg.set_key("acoustic.mode", "bogus").is_err());
+
+        cfg.set_key("acoustic.preset.double_click", "former").unwrap();
+        assert_eq!(
+            cfg.acoustic.desktop_bindings.double_click,
+            vec![
+                "hyprctl",
+                "dispatch",
+                "hl.dsp.focus({ workspace = \"previous_per_monitor\" })"
+            ]
+        );
+        cfg.set_key("acoustic.preset.pop", "play_pause").unwrap();
+        assert_eq!(
+            cfg.acoustic.desktop_bindings.pop,
+            vec!["omarchy-shell", "-q", "media", "playPause"]
+        );
+        cfg.set_key("acoustic.preset.pop", "off").unwrap();
+        assert!(cfg.acoustic.desktop_bindings.pop.is_empty());
     }
 }

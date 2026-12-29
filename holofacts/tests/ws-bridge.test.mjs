@@ -6,7 +6,42 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { SenseWsBridge } from "../lib/ws-bridge.mjs";
+import { SenseWsBridge, compactAcousticMessage, compactSenseMessage } from "../lib/ws-bridge.mjs";
+
+test("compactAcousticMessage extracts live acoustic snapshot and scrubs command args from events", () => {
+  assert.equal(compactAcousticMessage({ type: "state" }), null);
+  const msg = compactAcousticMessage({
+    type: "state",
+    ts_ms: 999,
+    acoustic: {
+      enabled: true,
+      active: true,
+      mode: "spatial",
+      listening: true,
+      noise_floor_db: -58.5,
+      level_db: -31.0,
+      last_trigger: { sound: "click", confidence: 0.91, latency_ms: 28, ts_ms: 995 },
+      active_hold: "hiss",
+      hold_duration_ms: 240,
+    },
+  });
+  assert.equal(msg.type, "acoustic");
+  assert.equal(msg.enabled, true);
+  assert.equal(msg.mode, "spatial");
+  assert.equal(msg.active_hold, "hiss");
+  assert.equal(msg.hold_duration_ms, 240);
+  assert.equal(msg.last_trigger.sound, "click");
+  assert.equal(msg.ts, 999);
+
+  const evt = compactSenseMessage({
+    type: "event",
+    event: "acoustic_triggered",
+    connected: false,
+    detail: "double_click:hyprctl dispatch workspace m+1",
+    ts_ms: 1001,
+  });
+  assert.equal(evt.detail, "double_click");
+});
 
 test("SenseWsBridge relays 60 Hz pose frames, validates token, and forwards recenter/close", async () => {
   const sockPath = path.join(os.tmpdir(), `holofact-mock-sense-${process.pid}-${Date.now()}.sock`);

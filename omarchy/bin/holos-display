@@ -105,6 +105,7 @@ status() {
   s=$(sense_status)
   local laptop mirror auto worn worn_source locked usb maint
   local brand hands_enabled hands_active hands_mode hands_models
+  local acoustic_enabled acoustic_active acoustic_mode
   laptop=$([[ $(toggle_state internal-monitor-disable) == on ]] && echo off || echo on)
   mirror=$(toggle_state internal-monitor-mirror)
   auto=$(auto_enabled && echo on || echo off)
@@ -116,6 +117,9 @@ status() {
   hands_active=false
   hands_mode="desktop"
   hands_models=false
+  acoustic_enabled=false
+  acoustic_active=false
+  acoustic_mode="desktop"
   if [[ -n $s ]]; then
     worn=$(jq -r '.worn.state // "unknown"' <<<"$s" 2>/dev/null || echo unknown)
     worn_source=$(jq -r '.worn.source // "none"' <<<"$s" 2>/dev/null || echo none)
@@ -124,6 +128,9 @@ status() {
     hands_active=$(jq -r 'if .hands.active == true then "true" else "false" end' <<<"$s" 2>/dev/null || echo false)
     hands_mode=$(jq -r '.hands.mode // "desktop"' <<<"$s" 2>/dev/null || echo desktop)
     hands_models=$(jq -r 'if .hands.models_ready == true then "true" else "false" end' <<<"$s" 2>/dev/null || echo false)
+    acoustic_enabled=$(jq -r 'if .acoustic.enabled == true then "true" else "false" end' <<<"$s" 2>/dev/null || echo false)
+    acoustic_active=$(jq -r 'if .acoustic.active == true then "true" else "false" end' <<<"$s" 2>/dev/null || echo false)
+    acoustic_mode=$(jq -r '.acoustic.mode // "desktop"' <<<"$s" 2>/dev/null || echo desktop)
   else
     worn="offline"
     worn_source="none"
@@ -134,7 +141,9 @@ status() {
       --argjson locked "$locked" --argjson usb "$usb" --argjson maintenance "$maint" \
       --argjson handsEnabled "$hands_enabled" --argjson handsActive "$hands_active" \
       --arg handsMode "$hands_mode" --argjson handsModelsReady "$hands_models" \
-      '{connected:false, laptop:$laptop, mirror:$mirror, auto:$auto, worn:$worn, wornSource:$wornSource, brand:$brand, locked:$locked, usb:$usb, maintenance:$maintenance, handsEnabled:$handsEnabled, handsActive:$handsActive, handsMode:$handsMode, handsModelsReady:$handsModelsReady}'
+      --argjson acousticEnabled "$acoustic_enabled" --argjson acousticActive "$acoustic_active" \
+      --arg acousticMode "$acoustic_mode" \
+      '{connected:false, laptop:$laptop, mirror:$mirror, auto:$auto, worn:$worn, wornSource:$wornSource, brand:$brand, locked:$locked, usb:$usb, maintenance:$maintenance, handsEnabled:$handsEnabled, handsActive:$handsActive, handsMode:$handsMode, handsModelsReady:$handsModelsReady, acousticEnabled:$acousticEnabled, acousticActive:$acousticActive, acousticMode:$acousticMode}'
     return
   fi
   local w h
@@ -143,7 +152,9 @@ status() {
     --arg ratePref "$(rate_pref)" --arg worn "$worn" --arg wornSource "$worn_source" --arg brand "$brand" \
     --argjson locked "$locked" --argjson usb "$usb" --argjson maintenance "$maint" \
     --argjson handsEnabled "$hands_enabled" --argjson handsActive "$hands_active" \
-    --arg handsMode "$hands_mode" --argjson handsModelsReady "$hands_models" '
+    --arg handsMode "$hands_mode" --argjson handsModelsReady "$hands_models" \
+    --argjson acousticEnabled "$acoustic_enabled" --argjson acousticActive "$acoustic_active" \
+    --arg acousticMode "$acoustic_mode" '
     "\(.width)x\(.height)@" as $p | {
       connected: true, output: .name, model: .description, brand: $brand,
       width, height, refresh: (.refreshRate | round), scale,
@@ -151,6 +162,7 @@ status() {
       modes: .availableModes, aspect: $aspect, laptop: $laptop, mirror: $mirror, auto: $auto,
       ratePref: $ratePref, worn: $worn, wornSource: $wornSource, locked: $locked, usb: $usb, maintenance: $maintenance,
       handsEnabled: $handsEnabled, handsActive: $handsActive, handsMode: $handsMode, handsModelsReady: $handsModelsReady,
+      acousticEnabled: $acousticEnabled, acousticActive: $acousticActive, acousticMode: $acousticMode,
       rates: ([.availableModes[] | select(startswith($p)) | ltrimstr($p) | rtrimstr("Hz") | tonumber | round] | unique | reverse),
       allRates: ([.availableModes[] | capture("@(?<r>[0-9.]+)Hz").r | tonumber | round] | unique | reverse)
     }' <<<"$g"
