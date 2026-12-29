@@ -1,5 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
-  <path d="M15 11H23V53H15C13.3 53 12 51.7 12 50V14C12 12.3 13.3 11 15 11Z" fill="currentColor"/>
-  <path d="M41 11H49C50.7 11 52 12.3 52 14V50C52 51.7 50.7 53 49 53H41V11Z" fill="currentColor"/>
-  <polygon points="21,32 32,23 43,32 32,41" fill="currentColor"/>
+  <!-- Exact D2 symmetry across both X=32 and Y=32 axes -->
+  <rect x="12" y="12" width="10" height="40" rx="3" fill="currentColor"/>
+  <rect x="42" y="12" width="10" height="40" rx="3" fill="currentColor"/>
+  <polygon points="20,32 32,22 44,32 32,42" fill="currentColor"/>
 </svg>

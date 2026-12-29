@@ -1,24 +1,24 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="320" height="84" viewBox="0 0 320 84" fill="none">
   <defs>
-    <linearGradient id="holos-bg" x1="10" y1="10" x2="74" y2="74" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0e1928"/>
+    <radialGradient id="holos-bg" cx="42" cy="42" r="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#112236"/>
       <stop offset="100%" stop-color="#05080f"/>
-    </linearGradient>
-    <linearGradient id="holos-rails" x1="22" y1="20" x2="62" y2="64" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#f2fbff"/>
-      <stop offset="100%" stop-color="#8be4ff"/>
-    </linearGradient>
-    <linearGradient id="holos-plane" x1="28" y1="42" x2="56" y2="42" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#22d3ee"/>
-      <stop offset="50%" stop-color="#7df9ff"/>
-      <stop offset="100%" stop-color="#38bdf8"/>
-    </linearGradient>
+    </radialGradient>
+    <radialGradient id="holos-rails" cx="42" cy="42" r="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f4fcff"/>
+      <stop offset="100%" stop-color="#b4ebff"/>
+    </radialGradient>
+    <radialGradient id="holos-plane" cx="42" cy="42" r="16" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8cfaff"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
+    </radialGradient>
   </defs>
+  <!-- Exact D2 bi-axially symmetrical mark centered at (42, 42) -->
   <rect x="8" y="8" width="68" height="68" rx="16" fill="url(#holos-bg)" stroke="#38e8ff" stroke-opacity="0.26" stroke-width="1.5"/>
-  <path d="M24 22H32V62H24C22.1 62 20.6 60.5 20.6 58.6V25.4C20.6 23.5 22.1 22 24 22Z" fill="url(#holos-rails)"/>
-  <path d="M52 22H60C61.9 22 63.4 23.5 63.4 25.4V58.6C63.4 60.5 61.9 62 60 62H52V22Z" fill="url(#holos-rails)"/>
-  <polygon points="30,42 42,33 54,42 42,51" fill="url(#holos-plane)" fill-opacity="0.24" stroke="url(#holos-plane)" stroke-width="2.6" stroke-linejoin="round"/>
-  <circle cx="42" cy="42" r="3" fill="#7df9ff"/>
+  <rect x="20.5" y="21.5" width="10" height="41" rx="3.4" fill="url(#holos-rails)"/>
+  <rect x="53.5" y="21.5" width="10" height="41" rx="3.4" fill="url(#holos-rails)"/>
+  <polygon points="28.5,42 42,32 55.5,42 42,52" fill="url(#holos-plane)" fill-opacity="0.22" stroke="url(#holos-plane)" stroke-width="2.6" stroke-linejoin="round"/>
+  <circle cx="42" cy="42" r="3.1" fill="#8cfaff"/>
   <text x="96" y="47" fill="#eaf6ff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="28" font-weight="600" letter-spacing="11">HOLOS</text>
   <text x="97" y="64" fill="#67e8f9" fill-opacity="0.78" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" letter-spacing="2.6">SPATIAL &amp; GESTURE PLATFORM</text>
 </svg>

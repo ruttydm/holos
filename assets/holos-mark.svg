@@ -1,22 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 64 64" fill="none">
   <defs>
-    <linearGradient id="holos-bg" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0e1928"/>
+    <radialGradient id="holos-bg" cx="32" cy="32" r="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#112236"/>
       <stop offset="100%" stop-color="#05080f"/>
-    </linearGradient>
-    <linearGradient id="holos-rails" x1="13" y1="12" x2="51" y2="52" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#f2fbff"/>
-      <stop offset="100%" stop-color="#8be4ff"/>
-    </linearGradient>
-    <linearGradient id="holos-plane" x1="21" y1="32" x2="43" y2="32" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#22d3ee"/>
-      <stop offset="50%" stop-color="#7df9ff"/>
-      <stop offset="100%" stop-color="#38bdf8"/>
-    </linearGradient>
+    </radialGradient>
+    <radialGradient id="holos-rails" cx="32" cy="32" r="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f4fcff"/>
+      <stop offset="100%" stop-color="#b4ebff"/>
+    </radialGradient>
+    <radialGradient id="holos-plane" cx="32" cy="32" r="14" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8cfaff"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
+    </radialGradient>
   </defs>
-  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#holos-bg)" stroke="#38e8ff" stroke-opacity="0.22" stroke-width="1.5"/>
-  <path d="M16 14H23V50H16C14.3 50 13 48.7 13 47V17C13 15.3 14.3 14 16 14Z" fill="url(#holos-rails)"/>
-  <path d="M41 14H48C49.7 14 51 15.3 51 17V47C51 48.7 49.7 50 48 50H41V14Z" fill="url(#holos-rails)"/>
-  <polygon points="21,32 32,24 43,32 32,40" fill="url(#holos-plane)" fill-opacity="0.24" stroke="url(#holos-plane)" stroke-width="2.4" stroke-linejoin="round"/>
-  <circle cx="32" cy="32" r="2.8" fill="#7df9ff"/>
+  <!-- Exact D2 symmetry across both X=32 and Y=32 axes -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#holos-bg)" stroke="#38e8ff" stroke-opacity="0.24" stroke-width="1.5"/>
+  <rect x="13" y="14" width="9" height="36" rx="3" fill="url(#holos-rails)"/>
+  <rect x="42" y="14" width="9" height="36" rx="3" fill="url(#holos-rails)"/>
+  <polygon points="20,32 32,23 44,32 32,41" fill="url(#holos-plane)" fill-opacity="0.22" stroke="url(#holos-plane)" stroke-width="2.4" stroke-linejoin="round"/>
+  <circle cx="32" cy="32" r="2.8" fill="#8cfaff"/>
 </svg>
