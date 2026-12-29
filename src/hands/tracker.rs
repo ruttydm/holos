@@ -95,8 +95,8 @@ mod onnx_impl {
                 palm_model,
                 hand_model,
                 anchors: generate_palm_anchors(),
-                palm_score_thresh: 0.50,
-                hand_conf_thresh: 0.65,
+                palm_score_thresh: 0.45,
+                hand_conf_thresh: 0.55,
             })
         }
 
@@ -210,22 +210,50 @@ mod onnx_impl {
         ) -> Result<Option<RawHand>, String> {
             const IN: usize = 224;
 
-            // Compute upright palm rotation from wrist (kp 0) to middle MCP (kp 2)
+            // Compute upright palm rotation from wrist (kp 0) to middle MCP (kp 2),
+            // matching OpenCV Zoo `MPHandPose._preprocess` exactly.
             let dx = palm.kps[2][0] - palm.kps[0][0];
             let dy = palm.kps[2][1] - palm.kps[0][1];
-            let angle = std::f32::consts::FRAC_PI_2 - (-dy).atan2(dx);
+            let mut angle = std::f32::consts::FRAC_PI_2 - (-dy).atan2(dx);
+            let two_pi = std::f32::consts::TAU;
+            angle -= two_pi * ((angle + std::f32::consts::PI) / two_pi).floor();
             let cos_a = angle.cos();
             let sin_a = angle.sin();
 
-            let bw = (palm.box_xyxy[2] - palm.box_xyxy[0]).max(16.0);
-            let bh = (palm.box_xyxy[3] - palm.box_xyxy[1]).max(16.0);
-            let box_size = bw.max(bh) * 2.6;
-            let raw_cx = (palm.box_xyxy[0] + palm.box_xyxy[2]) * 0.5;
-            let raw_cy = (palm.box_xyxy[1] + palm.box_xyxy[3]) * 0.5;
-            // Shift along rotated palm up-axis by -0.5 * palm_height so fingers stay centered
-            let shift = -0.5 * bh;
-            let cx = raw_cx - shift * sin_a;
-            let cy = raw_cy + shift * cos_a;
+            // Rotate all 7 palm keypoints into the upright frame around the palm box center
+            // so the crop box tightly encloses the rotated palm before shifting & enlarging.
+            let pivot_x = (palm.box_xyxy[0] + palm.box_xyxy[2]) * 0.5;
+            let pivot_y = (palm.box_xyxy[1] + palm.box_xyxy[3]) * 0.5;
+            let mut min_rx = f32::INFINITY;
+            let mut max_rx = f32::NEG_INFINITY;
+            let mut min_ry = f32::INFINITY;
+            let mut max_ry = f32::NEG_INFINITY;
+            for kp in &palm.kps {
+                let kx = kp[0] - pivot_x;
+                let ky = kp[1] - pivot_y;
+                // Forward OpenCV getRotationMatrix2D(+angle): x' = x*cos + y*sin, y' = -x*sin + y*cos
+                let rx = kx * cos_a + ky * sin_a;
+                let ry = -kx * sin_a + ky * cos_a;
+                min_rx = min_rx.min(rx);
+                max_rx = max_rx.max(rx);
+                min_ry = min_ry.min(ry);
+                max_ry = max_ry.max(ry);
+            }
+
+            let rot_w = (max_rx - min_rx).max(16.0);
+            let rot_h = (max_ry - min_ry).max(16.0);
+            let palm_bw = (palm.box_xyxy[2] - palm.box_xyxy[0]).max(16.0);
+            let palm_bh = (palm.box_xyxy[3] - palm.box_xyxy[1]).max(16.0);
+
+            // Shift upward along the rotated palm axis and enlarge by 3.3x so all 5 fingertips
+            // stay well inside the 224x224 frame (matches MediaPipe HandLandmarker training crop).
+            let rot_cx = (min_rx + max_rx) * 0.5;
+            let rot_cy = (min_ry + max_ry) * 0.5 - 0.52 * rot_h;
+            let box_size = (rot_w.max(rot_h) * 3.3).max(palm_bw.max(palm_bh) * 3.2);
+
+            // Map rotated crop center back to source image coords via inverse rotation M^T
+            let cx = pivot_x + rot_cx * cos_a - rot_cy * sin_a;
+            let cy = pivot_y + rot_cx * sin_a + rot_cy * cos_a;
 
             // Sample rotated 224x224 crop directly via bilinear inverse-affine lookup
             let mut blob = vec![0.0f32; IN * IN * 3];
@@ -397,6 +425,23 @@ mod tests {
             let black = vec![0u8; 320 * 240 * 3];
             let hands = tracker.infer(&black, 320, 240).expect("inference runs cleanly");
             assert!(hands.is_empty());
+
+            if let Ok(rgb) = std::fs::read("/tmp/test_hand_800x391.rgb") {
+                if rgb.len() == 800 * 391 * 3 {
+                    let detected = tracker.infer(&rgb, 800, 391).expect("real hand inference");
+                    assert!(
+                        !detected.is_empty(),
+                        "must detect the hand in the OpenCV Zoo test frame"
+                    );
+                    eprintln!(
+                        "Real hand detected: conf={:.3}, handedness={:?}, wrist={:?}, index_tip={:?}",
+                        detected[0].confidence,
+                        detected[0].handedness,
+                        detected[0].landmarks[0],
+                        detected[0].landmarks[8]
+                    );
+                }
+            }
         }
     }
 }

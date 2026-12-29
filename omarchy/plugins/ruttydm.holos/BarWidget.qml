@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Shapes
 import Quickshell
 import Quickshell.Io
 import Quickshell.Hyprland
@@ -365,12 +366,83 @@ Panel {
     }
   }
 
+  // Single-color bi-axially symmetrical Holos "Aperture H" vector mark (matches assets/holos-mark-mono.svg).
+  component HolosMark: Item {
+    id: mark
+    property color color: root.fg
+    readonly property real s: Math.min(width, height)
+    readonly property real ox: (width - s) * 0.5
+    readonly property real oy: (height - s) * 0.5
+
+    // Left optical rail (exact D2 symmetry on 64x64 grid)
+    Rectangle {
+      x: mark.ox + mark.s * (9.0 / 64.0)
+      y: mark.oy + mark.s * (10.0 / 64.0)
+      width: mark.s * (9.5 / 64.0)
+      height: mark.s * (44.0 / 64.0)
+      radius: mark.s * (3.0 / 64.0)
+      color: mark.color
+      antialiasing: true
+    }
+
+    // Right optical rail
+    Rectangle {
+      x: mark.ox + mark.s * (45.5 / 64.0)
+      y: mark.oy + mark.s * (10.0 / 64.0)
+      width: mark.s * (9.5 / 64.0)
+      height: mark.s * (44.0 / 64.0)
+      radius: mark.s * (3.0 / 64.0)
+      color: mark.color
+      antialiasing: true
+    }
+
+    // Hollow suspended optical diamond plane (crisp negative space at 16px)
+    Shape {
+      x: mark.ox
+      y: mark.oy
+      width: mark.s
+      height: mark.s
+      antialiasing: true
+      preferredRendererType: Shape.CurveRenderer
+
+      ShapePath {
+        strokeColor: mark.color
+        strokeWidth: mark.s * (4.2 / 64.0)
+        joinStyle: ShapePath.RoundJoin
+        fillColor: "transparent"
+        startX: mark.s * (18.0 / 64.0); startY: mark.s * 0.5
+        PathLine { x: mark.s * 0.5; y: mark.s * (19.0 / 64.0) }
+        PathLine { x: mark.s * (46.0 / 64.0); y: mark.s * 0.5 }
+        PathLine { x: mark.s * 0.5; y: mark.s * (45.0 / 64.0) }
+        PathLine { x: mark.s * (18.0 / 64.0); y: mark.s * 0.5 }
+      }
+    }
+
+    // Central focal dot
+    Rectangle {
+      readonly property real d: mark.s * (6.2 / 64.0)
+      x: mark.ox + (mark.s - d) * 0.5
+      y: mark.oy + (mark.s - d) * 0.5
+      width: d
+      height: d
+      radius: d * 0.5
+      color: mark.color
+      antialiasing: true
+    }
+  }
+
   BarIconButton {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.connected ? "\u{F02AA}" : (root.handsEnabled ? "\u{F0E47}" : "\u{F02AA}")
     active: root.opened || root.handsEnabled
+    iconComponent: Component {
+      HolosMark {
+        width: 64
+        height: 64
+        color: button.active && button.useActiveColor ? button.activeColor : button.foreground
+      }
+    }
     tooltipText: root.opened ? "" : (
       (root.connected
         ? strings.t("tooltip.glasses")
@@ -491,13 +563,13 @@ Panel {
               height: width
               radius: Style.cornerRadius > 0 ? width / 4 : 0
               color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.15)
-              Text {
+              border.width: 1
+              border.color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.28)
+              HolosMark {
                 anchors.centerIn: parent
-                textFormat: Text.PlainText
-                text: root.connected ? "\u{F02AA}" : (root.handsEnabled ? "\u{F0E47}" : "\u{F02AA}")
+                width: parent.width * 0.72
+                height: width
                 color: root.accent
-                font.family: Style.font.family
-                font.pixelSize: Style.font.title || Style.font.subtitle * 1.4
               }
             }
 

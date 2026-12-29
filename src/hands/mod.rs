@@ -405,6 +405,7 @@ pub struct HandsManager {
     gestures: Mutex<GestureEngine>,
     snapshot: Mutex<HandsSnapshot>,
     cam_stop: Mutex<Option<Arc<AtomicBool>>>,
+    cam_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     frame_tx: mpsc::Sender<CameraFrameMsg>,
     glasses_connected: Arc<AtomicBool>,
 }
@@ -441,6 +442,7 @@ impl HandsManager {
             gestures: Mutex::new(gestures),
             snapshot: Mutex::new(initial),
             cam_stop: Mutex::new(None),
+            cam_thread: Mutex::new(None),
             frame_tx,
             glasses_connected,
         });
@@ -542,6 +544,14 @@ impl HandsManager {
         if let Some(flag) = self.cam_stop.lock().await.take() {
             flag.store(true, Ordering::Relaxed);
         }
+        // Wait for the capture thread to drop V4l2Camera and release /dev/video0 before returning
+        // so an immediate restart never hits EBUSY.
+        if let Some(handle) = self.cam_thread.lock().await.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
+        }
         self.smoother.lock().await.reset();
         self.gestures.lock().await.reset();
         let mode = self.cfg.lock().await.mode;
@@ -581,7 +591,7 @@ impl HandsManager {
         let timing = self.timing.clone();
         let models_dir = default_models_dir();
 
-        let _ = std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("holos-hands-cam".into())
             .spawn(move || {
                 let tracker = match OnnxHandTracker::load(&models_dir) {
@@ -651,12 +661,17 @@ impl HandsManager {
                         }
                     }
 
-                    let elapsed = tick_start.elapsed();
-                    if elapsed < interval {
-                        std::thread::sleep(interval - elapsed);
+                    let mut remaining = interval.saturating_sub(tick_start.elapsed());
+                    while !remaining.is_zero() && !stop.load(Ordering::Relaxed) {
+                        let chunk = remaining.min(Duration::from_millis(20));
+                        std::thread::sleep(chunk);
+                        remaining = remaining.saturating_sub(chunk);
                     }
                 }
             });
+        if let Ok(h) = handle {
+            *self.cam_thread.lock().await = Some(h);
+        }
     }
 
     async fn consume_camera_frames(

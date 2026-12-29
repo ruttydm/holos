@@ -245,22 +245,43 @@ impl V4l2Camera {
             .map_err(|e| format!("Failed to open camera {path}: {e}"))?;
 
         // Try preferred pixel formats: NV12 (Apple ISP) then YUYV (UVC webcams).
+        // Retry briefly on EBUSY in case another consumer just released the device.
         let mut chosen_fmt = None;
-        for &fourcc in &[FOURCC_NV12, FOURCC_YUYV] {
-            let mut fmt: V4l2Format = unsafe { std::mem::zeroed() };
-            fmt.buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-            fmt.pix.width = req_w;
-            fmt.pix.height = req_h;
-            fmt.pix.pixelformat = fourcc;
-            if unsafe { libc::ioctl(file.as_raw_fd(), VIDIOC_S_FMT, &mut fmt) } == 0
-                && (fmt.pix.pixelformat == FOURCC_NV12 || fmt.pix.pixelformat == FOURCC_YUYV)
-            {
-                chosen_fmt = Some(fmt.pix);
-                break;
+        let mut last_err: Option<io::Error> = None;
+        'retry: for attempt in 0..6 {
+            for &fourcc in &[FOURCC_NV12, FOURCC_YUYV] {
+                let mut fmt: V4l2Format = unsafe { std::mem::zeroed() };
+                fmt.buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                fmt.pix.width = req_w;
+                fmt.pix.height = req_h;
+                fmt.pix.pixelformat = fourcc;
+                if unsafe { libc::ioctl(file.as_raw_fd(), VIDIOC_S_FMT, &mut fmt) } == 0 {
+                    if fmt.pix.pixelformat == FOURCC_NV12 || fmt.pix.pixelformat == FOURCC_YUYV {
+                        chosen_fmt = Some(fmt.pix);
+                        break 'retry;
+                    }
+                } else {
+                    last_err = Some(io::Error::last_os_error());
+                }
             }
+            if last_err
+                .as_ref()
+                .and_then(|e| e.raw_os_error())
+                == Some(libc::EBUSY)
+                && attempt < 5
+            {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                continue;
+            }
+            break;
         }
-        let pix = chosen_fmt
-            .ok_or_else(|| format!("Camera {path} does not support NV12 or YUYV capture"))?;
+        let pix = chosen_fmt.ok_or_else(|| match last_err {
+            Some(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                format!("Camera {path} is busy (in use by another app)")
+            }
+            Some(e) => format!("Failed configuring {path} for NV12/YUYV capture: {e}"),
+            None => format!("Camera {path} does not support NV12 or YUYV capture"),
+        })?;
 
         let mut req: V4l2RequestBuffers = unsafe { std::mem::zeroed() };
         req.count = 4;
