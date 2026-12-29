@@ -217,26 +217,37 @@ impl TrainedSoundClass {
                 out[i] = (0.35 / std).clamp(0.4, 2.0);
             }
         }
-        // Keep duration [16] and attack [17] softly weighted for transients so natural ring-down
-        // variation (e.g. 25 ms vs 55 ms) doesn't overpower spectral MFCC + band timbre.
+        // Keep duration [16], attack [17], and crest [22] softly weighted for transients so
+        // natural ring-down and volume/suction variation between click #1 and click #2 don't
+        // overpower spectral MFCC + band timbre.
         out[16] *= 0.35;
         out[17] *= 0.35;
+        out[22] *= 0.45;
         out
     }
 
-    /// Measure intra-class consistency (`0.0..=1.0`, higher = tighter calibration).
+    /// Measure intra-class consistency (`0.0..=1.0`, higher = tighter calibration) using
+    /// dimension-normalized RMS distance so the score is scale-independent and robust to one
+    /// slightly softer/louder sample.
     pub fn consistency_score(&self) -> f32 {
         if self.samples.len() < 2 {
             return 1.0;
         }
         let mean = self.centroid();
-        let mean_dist = self
+        let mut dists: Vec<f32> = self
             .samples
             .iter()
-            .map(|s| euclidean_dist(&s.vector, &mean))
-            .sum::<f32>()
-            / self.samples.len() as f32;
-        (-mean_dist * 0.45).exp().clamp(0.0, 1.0)
+            .map(|s| euclidean_dist(&s.vector, &mean) / (SIGNATURE_DIM as f32).sqrt())
+            .collect();
+        dists.sort_by(|a, b| a.total_cmp(b));
+        // Trim the single worst outlier when >= 6 samples exist so one stray breath doesn't dominate.
+        let keep = if dists.len() >= 6 {
+            dists.len() - 1
+        } else {
+            dists.len()
+        };
+        let rms_mean = dists[..keep].iter().sum::<f32>() / keep as f32;
+        (-rms_mean * 0.95).exp().clamp(0.0, 1.0)
     }
 }
 
@@ -424,7 +435,7 @@ impl AcousticProfile {
                 .samples
                 .iter()
                 .map(|tpl| {
-                    let d = weighted_euclidean(&sig.vector, &tpl.vector, &weights);
+                    let d = weighted_rms_dist(&sig.vector, &tpl.vector, &weights);
                     let cos = masked_cosine_similarity(&sig.vector, &tpl.vector, sustained);
                     (d, cos)
                 })
@@ -435,10 +446,12 @@ impl AcousticProfile {
             let knn_dist = sample_dists[..k].iter().map(|x| x.0).sum::<f32>() / k as f32;
             let knn_cos = sample_dists[..k].iter().map(|x| x.1).sum::<f32>() / k as f32;
 
-            // Blend k-NN with centroid distance for robustness to outliers.
+            // Favor k-NN (0.80) over global centroid (0.20) so natural mouth-shape pitch variation
+            // across a user's real clicks (e.g. 1.4 kHz .. 4.2 kHz) matches its nearest cluster
+            // cleanly while remaining robust to single outlier training samples.
             let c_vec = cls.centroid();
-            let c_dist = weighted_euclidean(&sig.vector, &c_vec, &weights);
-            let blended_dist = 0.7 * knn_dist + 0.3 * c_dist;
+            let c_dist = weighted_rms_dist(&sig.vector, &c_vec, &weights);
+            let blended_dist = 0.80 * knn_dist + 0.20 * c_dist;
 
             scores.push(ClassScore {
                 name: cls.name.clone(),
@@ -454,8 +467,8 @@ impl AcousticProfile {
         scores.sort_by(|a, b| a.dist.total_cmp(&b.dist));
 
         let best = &scores[0];
-        let max_accept_dist = 1.90f32;
-        if best.dist > max_accept_dist || best.cosine < 0.55 {
+        let max_accept_dist = 0.40f32;
+        if best.dist > max_accept_dist || best.cosine < 0.60 {
             return None;
         }
 
@@ -471,7 +484,7 @@ impl AcousticProfile {
 
         // Check margin independently against the closest negative/reject class (not just runner-up!).
         if let Some(best_neg) = scores.iter().find(|s| s.negative) {
-            let neg_ratio = best_neg.dist / best.dist.max(0.05);
+            let neg_ratio = best_neg.dist / best.dist.max(0.02);
             if neg_ratio < 1.18 {
                 return Some(ProfileMatch {
                     sound: best_neg.name.clone(),
@@ -484,16 +497,17 @@ impl AcousticProfile {
 
         // Check margin against closest competing positive class.
         let margin_boost = if let Some(second_pos) = scores.iter().skip(1).find(|s| !s.negative) {
-            let ratio = second_pos.dist / best.dist.max(0.05);
+            let ratio = second_pos.dist / best.dist.max(0.02);
             if ratio < 1.08 { 0.78 } else { 1.0 }
         } else {
             1.0
         };
 
-        // Smooth confidence curve combining distance and cosine similarity.
-        let dist_conf = (-best.dist * best.dist * 0.28).exp();
-        let cos_conf = ((best.cosine - 0.50) / 0.50).clamp(0.0, 1.0);
-        let confidence = (0.62 * dist_conf + 0.38 * cos_conf) * margin_boost;
+        // Smooth confidence curve calibrated for dimension-normalized RMS distance + k-NN cosine.
+        let scaled = best.dist / 0.42;
+        let dist_conf = (-scaled * scaled).exp();
+        let cos_conf = ((best.cosine - 0.55) / 0.45).clamp(0.0, 1.0);
+        let confidence = (0.55 * dist_conf + 0.45 * cos_conf) * margin_boost;
 
         Some(ProfileMatch {
             sound: best.name.clone(),
@@ -513,17 +527,25 @@ fn euclidean_dist(a: &[f32; SIGNATURE_DIM], b: &[f32; SIGNATURE_DIM]) -> f32 {
     sum.sqrt()
 }
 
-fn weighted_euclidean(
+/// Dimension-normalized weighted RMS distance (`sqrt(sum((d_i * w_i)^2) / sum(w_i^2))`).
+/// Invariant to active dimensionality (24 dims for transients vs 22 dims for sustained holds).
+fn weighted_rms_dist(
     a: &[f32; SIGNATURE_DIM],
     b: &[f32; SIGNATURE_DIM],
     w: &[f32; SIGNATURE_DIM],
 ) -> f32 {
-    let mut sum = 0.0f32;
+    let mut num = 0.0f32;
+    let mut den = 0.0f32;
     for i in 0..SIGNATURE_DIM {
         let d = (a[i] - b[i]) * w[i];
-        sum += d * d;
+        num += d * d;
+        den += w[i] * w[i];
     }
-    sum.sqrt()
+    if den > 1e-8 {
+        (num / den).sqrt()
+    } else {
+        0.0
+    }
 }
 
 pub fn cosine_similarity(a: &[f32; SIGNATURE_DIM], b: &[f32; SIGNATURE_DIM]) -> f32 {

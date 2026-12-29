@@ -1008,9 +1008,10 @@ impl AcousticManager {
                             } else {
                                 Duration::from_millis(260)
                             };
+                            let min_snr = if cal.spec.negative { 8.0 } else { 12.0 };
                             if cal.last_sample_at.elapsed() >= min_gap
                                 && sig.duration_ms >= 10
-                                && sig.peak_snr_db >= 8.0
+                                && sig.peak_snr_db >= min_snr
                             {
                                 cal.last_sample_at = Instant::now();
                                 let skip_note = if sig.max_peak >= 0.985 {

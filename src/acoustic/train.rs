@@ -185,8 +185,9 @@ pub fn run_train_wizard(
             if last_capture_at.elapsed() < min_gap {
                 continue;
             }
-            // Quality gate: ignore tiny glitches (< 10 ms or SNR < 8 dB) and clipped bangs.
-            if sig.duration_ms < 10 || sig.peak_snr_db < 8.0 {
+            // Quality gate: ignore tiny glitches (< 10 ms or faint rustles) and clipped bangs.
+            let min_snr = if negative { 8.0 } else { 12.0 };
+            if sig.duration_ms < 10 || sig.peak_snr_db < min_snr {
                 continue;
             }
             if sig.max_peak >= 0.985 {

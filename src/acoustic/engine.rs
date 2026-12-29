@@ -13,10 +13,10 @@ use std::collections::VecDeque;
 
 const HOP_MS: u32 = 10;
 const MAX_TRANSIENT_MS: u32 = 95;
-const MIN_DOUBLE_CLICK_GAP_MS: u64 = 70;
+const MIN_DOUBLE_CLICK_GAP_MS: u64 = 45;
 const TYPING_WINDOW_MS: u64 = 650;
 const TYPING_SUPPRESS_MS: u64 = 650;
-const SPEECH_SUPPRESS_MS: u64 = 350;
+const SPEECH_SUPPRESS_MS: u32 = 350;
 
 /// Discrete or continuous trigger event emitted by `AcousticEngine::process_hop`.
 #[derive(Debug, Clone, PartialEq)]
@@ -82,12 +82,20 @@ struct PendingSingleClick {
     latency_ms: u32,
 }
 
+/// Absorbs monotonically decaying room reverb after a sharp transient exits early via `sharp_decay`,
+/// while immediately re-arming if a genuine new attack (> 2.1x tail RMS) arrives for a fast double click.
+struct TailDrain {
+    prev_rms: f32,
+    frames_left: u32,
+}
+
 pub struct AcousticEngine {
     cfg: AcousticConfig,
     profile: AcousticProfile,
     extractor: FeatureExtractor,
     noise_floor: NoiseFloor,
     burst: Option<ActiveBurst>,
+    tail_drain: Option<TailDrain>,
     hold: Option<ActiveHold>,
     hold_candidate: Option<(String, u32, f32, u64)>, // (sound, consecutive_frames, conf_sum, start_ts)
     last_trigger_ms: u64,
@@ -111,6 +119,7 @@ impl AcousticEngine {
             extractor: FeatureExtractor::new(),
             noise_floor: NoiseFloor::new(),
             burst: None,
+            tail_drain: None,
             hold: None,
             hold_candidate: None,
             last_trigger_ms: 0,
@@ -133,6 +142,7 @@ impl AcousticEngine {
         self.training_mode = training;
         self.training_sustained = training && sustained;
         self.burst = None;
+        self.tail_drain = None;
         self.hold = None;
         self.hold_candidate = None;
     }
@@ -157,6 +167,7 @@ impl AcousticEngine {
         self.extractor.reset();
         self.noise_floor.reset();
         self.burst = None;
+        self.tail_drain = None;
         self.hold = None;
         self.hold_candidate = None;
         self.last_trigger_ms = 0;
@@ -212,6 +223,7 @@ impl AcousticEngine {
 
         // Fast-path idle skip: when quiet and no event is active, skip FFT/MFCC completely!
         if !gate_open && !in_event {
+            self.tail_drain = None;
             self.hold_candidate = None;
             self.prolonged_unclassed_frames = 0;
             return FrameStep {
@@ -239,7 +251,37 @@ impl AcousticEngine {
             self.update_holds(&feat, gate_open, snr_db, ts_ms, &mut events);
         }
 
-        // 2. Update transient burst collector when not inside an already-engaged sustained hold.
+        // 2. Drain monotonically decaying reverb tail after a sharp transient exit, re-arming
+        // immediately on any fresh positive attack (e.g. a fast 2nd click in a double-click!).
+        if let Some(ref mut td) = self.tail_drain {
+            if !gate_open || td.frames_left == 0 {
+                self.tail_drain = None;
+            } else if hop_rms > td.prev_rms * 2.1 && snr_db >= open_thresh {
+                self.tail_drain = None;
+            } else {
+                td.prev_rms = td.prev_rms.min(hop_rms);
+                td.frames_left -= 1;
+                let (active_hold, hold_duration_ms) = match &self.hold {
+                    Some(h) => (Some(h.sound.clone()), ts_ms.saturating_sub(h.started_ts_ms)),
+                    None => (None, 0),
+                };
+                return FrameStep {
+                    level_db,
+                    noise_floor_db: floor_db,
+                    snr_db,
+                    gate_open,
+                    active_hold,
+                    hold_duration_ms,
+                    suppressed_reason: self.active_suppression_reason(ts_ms),
+                    centroid_hz,
+                    zcr,
+                    events,
+                    captured_signature: None,
+                };
+            }
+        }
+
+        // 3. Update transient burst collector when not inside an already-engaged sustained hold.
         if self.hold.is_some() {
             self.burst = None;
             self.prolonged_unclassed_frames = 0;
@@ -278,6 +320,10 @@ impl AcousticEngine {
 
                     if sharp_decay {
                         let finished = self.burst.take().unwrap();
+                        self.tail_drain = Some(TailDrain {
+                            prev_rms: hop_rms,
+                            frames_left: 8,
+                        });
                         captured_signature = self.finalize_transient(finished, ts_ms, &mut events);
                     } else if dur_ms > MAX_TRANSIENT_MS && !self.training_mode {
                         // Longer than any discrete click/pop -> speech, cough, or sustained ambient noise.
@@ -446,36 +492,19 @@ impl AcousticEngine {
         // Long unclassed burst -> speech/cough guard suppresses trailing plosives briefly.
         if burst.tainted_speech || sig.duration_ms > MAX_TRANSIENT_MS {
             if self.cfg.speech_guard {
-                self.speech_suppress_until_ms = ts_ms + SPEECH_SUPPRESS_MS;
+                self.speech_suppress_until_ms = ts_ms + SPEECH_SUPPRESS_MS as u64;
             }
             return Some(sig);
         }
 
-        // Record impulse timestamp for keyboard-typing cadence detection.
+        // Detect laptop-chassis keyboard thud (strong sub-500 Hz thock).
+        // Note: Asahi MacBook mic EQ keeps spectral flatness very low (0.01..0.15) even on
+        // keystrokes, so we rely on sub-500 Hz chassis energy rather than flatness.
         if self.cfg.typing_guard {
-            while let Some(&front) = self.recent_impulses.front() {
-                if ts_ms.saturating_sub(front) > TYPING_WINDOW_MS {
-                    self.recent_impulses.pop_front();
-                } else {
-                    break;
-                }
-            }
-            self.recent_impulses.push_back(burst.onset_ts_ms);
-
-            // Detect laptop-chassis keyboard thud (strong sub-500 Hz thock).
-            // Note: Asahi MacBook mic EQ keeps spectral flatness very low (0.01..0.15) even on
-            // keystrokes, so we rely on sub-500 Hz chassis energy rather than flatness.
             let low_ratio = sig.vector[12];
             let chassis_thud = low_ratio >= 0.34 && sig.centroid_hz < 1_650.0;
             if chassis_thud {
                 self.typing_suppress_until_ms = ts_ms + 500;
-                return Some(sig);
-            }
-            // Rapid typing train: >= 3 impulses inside 650 ms (real double-click is 2!).
-            if self.recent_impulses.len() >= 3 {
-                self.typing_suppress_until_ms = ts_ms + TYPING_SUPPRESS_MS;
-                self.pending_single_click = None;
-                self.last_click = None;
                 return Some(sig);
             }
         }
@@ -487,22 +516,62 @@ impl AcousticEngine {
 
         // Classify transient: personal trained profile first, then built-in physics fallback.
         let classification = self.classify_transient(&sig, ts_ms);
+
+        // Record non-calibrated / unclassified impulses for keyboard-typing cadence detection so
+        // rapid typing trips `typing_guard`, while rapid intentional calibrated double-clicks
+        // (e.g. switching 2-3 workspaces quickly) never lock themselves out!
+        let calibrated_positive = classification
+            .as_ref()
+            .is_some_and(|(s, _)| self.profile.has_class(s));
+        if self.cfg.typing_guard && !calibrated_positive {
+            while let Some(&front) = self.recent_impulses.front() {
+                if ts_ms.saturating_sub(front) > TYPING_WINDOW_MS {
+                    self.recent_impulses.pop_front();
+                } else {
+                    break;
+                }
+            }
+            self.recent_impulses.push_back(burst.onset_ts_ms);
+            // Rapid typing train: >= 3 uncalibrated impulses inside 650 ms (real double-click is 2!).
+            if self.recent_impulses.len() >= 3 {
+                self.typing_suppress_until_ms = ts_ms + TYPING_SUPPRESS_MS;
+                self.pending_single_click = None;
+                self.last_click = None;
+                return Some(sig);
+            }
+        }
+
         let Some((sound, confidence)) = classification else {
             return Some(sig);
         };
 
-        if confidence < self.cfg.confidence_threshold as f32 {
+        // Biomechanically, the 2nd click of a rapid double-click ("TCK-tck") often has slightly
+        // softer suction than click #1; when click #1 is already pending inside the double-click
+        // window, allow a small confidence margin so the pair completes reliably on the first try.
+        let click_pair_pending = sound == "click"
+            && self
+                .last_click
+                .is_some_and(|(prev, _)| ts_ms.saturating_sub(prev) <= self.cfg.double_click_window_ms);
+        let min_conf = if click_pair_pending {
+            (self.cfg.confidence_threshold as f32 - 0.10).max(0.45)
+        } else {
+            self.cfg.confidence_threshold as f32
+        };
+        if confidence < min_conf {
             return Some(sig);
         }
 
         let latency_ms = ts_ms.saturating_sub(burst.onset_ts_ms) as u32;
 
-        // Special handling for `click` -> `double_click` composition with spectral self-consistency!
+        // Special handling for `click` -> `double_click` composition!
         if sound == "click" {
             if let Some((prev_click, prev_vec)) = self.last_click {
                 let gap = ts_ms.saturating_sub(prev_click);
                 let spectral_sim = cosine_similarity(&sig.vector, &prev_vec);
-                let min_sim = if self.profile.has_class("click") { 0.42 } else { 0.55 };
+                // When `click` is personally calibrated, both clicks already matched the user's
+                // trained model, so allow natural "tick-tock" mouth-shape pitch variation between
+                // click #1 and click #2 instead of rejecting genuine pairs.
+                let min_sim = if self.profile.has_class("click") { 0.05 } else { 0.40 };
                 if gap >= MIN_DOUBLE_CLICK_GAP_MS
                     && gap <= self.cfg.double_click_window_ms
                     && spectral_sim >= min_sim
@@ -1009,5 +1078,96 @@ mod tests {
         evts.extend(feed_pcm(&mut engine, &[0.0; HOP_SAMPLES * 35], 0.001, &mut rng, &mut t));
         assert_eq!(evts.len(), 1);
         assert!(matches!(&evts[0], AcousticEvent::Trigger { sound, .. } if sound == "double_click"));
+    }
+
+    #[test]
+    fn reverberant_tail_and_back_to_back_calibrated_double_clicks_fire_on_first_try() {
+        // Synthesize a tongue click at variable cavity frequency (dark 1.7 kHz vs bright 3.6 kHz)
+        // plus realistic 60 ms room reverb tail that stays well above the VAD floor!
+        let synth_reverb_click = |rng: &mut Rng, freq: f32, gain: f32| -> Vec<f32> {
+            let n = (SAMPLE_RATE as usize * 75) / 1000;
+            (0..n)
+                .map(|i| {
+                    let t = i as f32 / SAMPLE_RATE as f32;
+                    let core = (-t * 240.0).exp()
+                        * (0.72 * (2.0 * PI * freq * t).sin() + 0.25 * rng.next_f32());
+                    // Smooth 60 ms room reverb tail starting ~14 dB below peak
+                    let tail = if t >= 0.015 {
+                        0.12 * (-(t - 0.015) * 45.0).exp() * (2.0 * PI * (freq * 0.7) * t).sin()
+                    } else {
+                        0.0
+                    };
+                    gain * (core + tail)
+                })
+                .collect()
+        };
+
+        // 1. Calibrate a personal click profile spanning both dark (1.8 kHz) and bright (3.6 kHz) clicks.
+        let mut train_engine =
+            AcousticEngine::new(AcousticConfig::default(), AcousticProfile::default());
+        train_engine.set_training_mode_kind(true, false);
+        let mut rng = Rng::new(77);
+        let mut t = 1_000u64;
+        feed_ambient(&mut train_engine, &mut rng, 400, 0.0008, &mut t);
+
+        let mut samples = Vec::new();
+        for freq in [1_800.0, 2_000.0, 2_300.0, 3_300.0, 3_600.0, 3_800.0] {
+            let pcm = synth_reverb_click(&mut rng, freq, 0.45);
+            for chunk in pcm.chunks(HOP_SAMPLES) {
+                let mut hop = [0.0f32; HOP_SAMPLES];
+                for (i, slot) in hop.iter_mut().enumerate() {
+                    *slot = chunk.get(i).copied().unwrap_or(0.0) + rng.next_f32() * 0.0008;
+                }
+                let step = train_engine.process_hop(&hop, t);
+                if let Some(sig) = step.captured_signature {
+                    samples.push(sig);
+                }
+                t += 10;
+            }
+            feed_ambient(&mut train_engine, &mut rng, 150, 0.0008, &mut t);
+        }
+        assert_eq!(samples.len(), 6, "tail_drain must prevent ghost reverb samples during training");
+
+        let mut profile = AcousticProfile::default();
+        profile
+            .upsert_samples("click", false, samples, false, None, 1000)
+            .unwrap();
+
+        // 2. Live engine with BOTH typing_guard AND speech_guard enabled!
+        let mut cfg = AcousticConfig::default();
+        cfg.typing_guard = true;
+        cfg.speech_guard = true;
+        let mut live = AcousticEngine::new(cfg, profile);
+        let mut t = 1_000u64;
+        feed_ambient(&mut live, &mut rng, 400, 0.0008, &mut t);
+
+        // Attempt 1: dark click (1.8 kHz, loud) with reverb tail, then 75 ms later bright softer click (3.6 kHz)!
+        let c1 = synth_reverb_click(&mut rng, 1_800.0, 0.48);
+        let mut evts = feed_pcm(&mut live, &c1, 0.0008, &mut rng, &mut t);
+        evts.extend(feed_pcm(&mut live, &[0.0; HOP_SAMPLES * 3], 0.0008, &mut rng, &mut t));
+        let c2 = synth_reverb_click(&mut rng, 3_600.0, 0.24);
+        evts.extend(feed_pcm(&mut live, &c2, 0.0008, &mut rng, &mut t));
+        evts.extend(feed_pcm(&mut live, &[0.0; HOP_SAMPLES * 6], 0.0008, &mut rng, &mut t));
+
+        let d1 = evts
+            .iter()
+            .filter(|e| matches!(e, AcousticEvent::Trigger { sound, .. } if sound == "double_click"))
+            .count();
+        assert_eq!(d1, 1, "first dark->bright reverberant double click must fire on first try: {evts:?}");
+
+        // Attempt 2: immediately 180 ms later, do a SECOND double click (workspace 1 -> 2 -> 3)!
+        feed_ambient(&mut live, &mut rng, 180, 0.0008, &mut t);
+        let c3 = synth_reverb_click(&mut rng, 3_500.0, 0.45);
+        let mut evts2 = feed_pcm(&mut live, &c3, 0.0008, &mut rng, &mut t);
+        evts2.extend(feed_pcm(&mut live, &[0.0; HOP_SAMPLES * 3], 0.0008, &mut rng, &mut t));
+        let c4 = synth_reverb_click(&mut rng, 1_900.0, 0.25);
+        evts2.extend(feed_pcm(&mut live, &c4, 0.0008, &mut rng, &mut t));
+        evts2.extend(feed_pcm(&mut live, &[0.0; HOP_SAMPLES * 6], 0.0008, &mut rng, &mut t));
+
+        let d2 = evts2
+            .iter()
+            .filter(|e| matches!(e, AcousticEvent::Trigger { sound, .. } if sound == "double_click"))
+            .count();
+        assert_eq!(d2, 1, "back-to-back calibrated double click must not self-trigger typing_guard: {evts2:?}");
     }
 }
