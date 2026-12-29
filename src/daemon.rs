@@ -10,6 +10,7 @@
 //!   (`xreal_air`, `viture`, `rokid`, `rayneo`) through the same fusion, worn-detection, IPC,
 //!   and desktop action pipeline.
 
+use crate::acoustic::{AcousticManager, AcousticUpdate};
 use crate::actions::{
     AudioManager, IdleManager, ParallaxManager, run_disconnect_cleanup, run_initial_worn_actions,
     run_put_on_actions, run_take_off_actions,
@@ -65,6 +66,11 @@ pub async fn run_daemon(mut cfg: AppConfig, config_path: Option<PathBuf>) -> Res
     let init_hands = hands_mgr.sync_config(cfg.hands.clone()).await;
     hub.update_hands(init_hands, false, false);
 
+    // Standalone + AR acoustic trigger engine (opens mic ONLY if `cfg.acoustic.enabled == true`).
+    let (acoustic_mgr, mut acoustic_rx) = AcousticManager::new(cfg.acoustic.clone());
+    let init_acoustic = acoustic_mgr.sync_config(cfg.acoustic.clone()).await;
+    hub.update_acoustic(init_acoustic, false, false);
+
     // Forward hands updates continuously into the IPC hub regardless of glasses connection.
     let hands_hub = hub.clone();
     let hands_connected_flag = glasses_connected.clone();
@@ -84,10 +90,29 @@ pub async fn run_daemon(mut cfg: AppConfig, config_path: Option<PathBuf>) -> Res
         }
     });
 
+    // Forward acoustic updates continuously into the IPC hub regardless of glasses connection.
+    let acoustic_hub = hub.clone();
+    let acoustic_connected_flag = glasses_connected.clone();
+    let mut acoustic_shut = shut_rx.clone();
+    let acoustic_forwarder = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = acoustic_shut.changed() => {
+                    if *acoustic_shut.borrow() {
+                        break;
+                    }
+                }
+                Some(upd) = acoustic_rx.recv() => {
+                    publish_acoustic_update(&acoustic_hub, &acoustic_connected_flag, upd);
+                }
+            }
+        }
+    });
+
     let server_handle = tokio::spawn(serve_socket(listener, hub.clone(), shut_rx.clone()));
 
     eprintln!(
-        "holos: listening on {} (multi-brand AR glasses + standalone hand tracking ready)",
+        "holos: listening on {} (multi-brand AR glasses + hands + acoustic triggers ready)",
         sock_path.display()
     );
 
@@ -124,6 +149,7 @@ pub async fn run_daemon(mut cfg: AppConfig, config_path: Option<PathBuf>) -> Res
                 &audio,
                 &parallax,
                 &hands_mgr,
+                &acoustic_mgr,
                 &hub,
                 &glasses_connected,
                 None,
@@ -174,6 +200,7 @@ pub async fn run_daemon(mut cfg: AppConfig, config_path: Option<PathBuf>) -> Res
                     &audio,
                     &parallax,
                     &hands_mgr,
+                    &acoustic_mgr,
                     &glasses_connected,
                     &mut ctrl_rx,
                     &mut shut_rx,
@@ -182,7 +209,10 @@ pub async fn run_daemon(mut cfg: AppConfig, config_path: Option<PathBuf>) -> Res
 
                 glasses_connected.store(false, Ordering::Relaxed);
                 eprintln!("holos: disconnected from {}", link.interface);
-                hub.set_state(StateMessage::disconnected_with_hands(hub.current_hands()), true);
+                hub.set_state(
+                    StateMessage::disconnected_with(hub.current_hands(), hub.current_acoustic()),
+                    true,
+                );
                 hub.emit_event(EventMessage::new(
                     "disconnected",
                     false,
@@ -230,6 +260,7 @@ pub async fn run_daemon(mut cfg: AppConfig, config_path: Option<PathBuf>) -> Res
                 &audio,
                 &parallax,
                 &hands_mgr,
+                &acoustic_mgr,
                 &glasses_connected,
                 &mut ctrl_rx,
                 &mut shut_rx,
@@ -238,7 +269,10 @@ pub async fn run_daemon(mut cfg: AppConfig, config_path: Option<PathBuf>) -> Res
 
             glasses_connected.store(false, Ordering::Relaxed);
             eprintln!("holos: disconnected from {} ({})", dev.model, dev.interface);
-            hub.set_state(StateMessage::disconnected_with_hands(hub.current_hands()), true);
+            hub.set_state(
+                StateMessage::disconnected_with(hub.current_hands(), hub.current_acoustic()),
+                true,
+            );
             hub.emit_event(EventMessage::new(
                 "disconnected",
                 false,
@@ -275,7 +309,7 @@ pub async fn run_daemon(mut cfg: AppConfig, config_path: Option<PathBuf>) -> Res
                 _ = netlink.wait_event() => {}
                 _ = uevent.wait_event() => {}
                 Some(cmd) = ctrl_rx.recv() => {
-                    handle_control_command(cmd, &mut cfg, config_path.as_deref(), &idle, &audio, &parallax, &hands_mgr, &hub, &glasses_connected, None, None).await;
+                    handle_control_command(cmd, &mut cfg, config_path.as_deref(), &idle, &audio, &parallax, &hands_mgr, &acoustic_mgr, &hub, &glasses_connected, None, None).await;
                 }
                 _ = tokio::time::sleep(Duration::from_millis(400)) => {}
             }
@@ -290,19 +324,21 @@ pub async fn run_daemon(mut cfg: AppConfig, config_path: Option<PathBuf>) -> Res
                 _ = netlink.wait_event() => {}
                 _ = uevent.wait_event() => {}
                 Some(cmd) = ctrl_rx.recv() => {
-                    handle_control_command(cmd, &mut cfg, config_path.as_deref(), &idle, &audio, &parallax, &hands_mgr, &hub, &glasses_connected, None, None).await;
+                    handle_control_command(cmd, &mut cfg, config_path.as_deref(), &idle, &audio, &parallax, &hands_mgr, &acoustic_mgr, &hub, &glasses_connected, None, None).await;
                 }
             }
         }
     }
 
     hands_mgr.stop_camera().await;
+    acoustic_mgr.stop_capture().await;
     parallax.stop().await;
     if idle.release().await {
         eprintln!("holos: released idle inhibit on shutdown");
     }
     let _ = shut_tx.send(true);
     let _ = hands_forwarder.await;
+    let _ = acoustic_forwarder.await;
     let _ = server_handle.await;
     eprintln!("holos: shutdown complete");
     Ok(())
@@ -327,6 +363,25 @@ fn publish_hands_update(hub: &Arc<IpcHub>, glasses_connected: &AtomicBool, upd: 
     }
 }
 
+fn publish_acoustic_update(hub: &Arc<IpcHub>, glasses_connected: &AtomicBool, upd: AcousticUpdate) {
+    let connected = glasses_connected.load(Ordering::Relaxed);
+    let immediate = upd.immediate || upd.snapshot.error.is_some() || upd.triggered_label.is_some();
+    hub.update_acoustic(upd.snapshot, true, immediate);
+    if let Some(label) = upd.triggered_label {
+        let detail = match upd.action_ran {
+            Some(act) => format!("{label}:{act}"),
+            None => label,
+        };
+        hub.emit_event(EventMessage::new(
+            "acoustic_triggered",
+            connected,
+            None,
+            None,
+            Some(detail),
+        ));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_control_command(
     cmd: DaemonControl,
@@ -336,6 +391,7 @@ async fn handle_control_command(
     audio: &Arc<AudioManager>,
     parallax: &Arc<ParallaxManager>,
     hands_mgr: &Arc<HandsManager>,
+    acoustic_mgr: &Arc<AcousticManager>,
     hub: &Arc<IpcHub>,
     glasses_connected: &AtomicBool,
     fusion: Option<&mut SensorFusion>,
@@ -371,6 +427,7 @@ async fn handle_control_command(
                 audio,
                 parallax,
                 hands_mgr,
+                acoustic_mgr,
                 hub,
                 worn,
             )
@@ -398,6 +455,32 @@ async fn handle_control_command(
             let upd = hands_mgr.inject_raw_frame(frame, now_unix_ms()).await;
             publish_hands_update(hub, glasses_connected, upd);
         }
+        DaemonControl::AcousticSet {
+            enabled,
+            mode,
+            persisted,
+        } => {
+            if let Some(en) = enabled {
+                cfg.acoustic.enabled = en;
+            }
+            if let Some(m) = mode {
+                cfg.acoustic.mode = m;
+            }
+            let snap = acoustic_mgr.set_runtime(enabled, mode, persisted).await;
+            let detail = format!("enabled={} mode={}", snap.enabled, snap.mode.as_str());
+            hub.update_acoustic(snap, true, true);
+            hub.emit_event(EventMessage::new(
+                "acoustic_state_changed",
+                connected,
+                None,
+                None,
+                Some(detail),
+            ));
+        }
+        DaemonControl::InjectAcoustic(event) => {
+            let upd = acoustic_mgr.inject_event(event, now_unix_ms()).await;
+            publish_acoustic_update(hub, glasses_connected, upd);
+        }
     }
 }
 
@@ -421,6 +504,7 @@ async fn reload_config_in_place(
     audio: &Arc<AudioManager>,
     parallax: &Arc<ParallaxManager>,
     hands_mgr: &Arc<HandsManager>,
+    acoustic_mgr: &Arc<AcousticManager>,
     hub: &Arc<IpcHub>,
     worn: Option<&mut WornDetector>,
 ) {
@@ -437,10 +521,14 @@ async fn reload_config_in_place(
             idle.apply_config(next.idle.clone(), currently_worn).await;
             parallax.sync(&next.parallax, connected).await;
             let hands_snap = hands_mgr.sync_disk_config(next.hands.clone()).await;
+            let acoustic_snap = acoustic_mgr.sync_disk_config(next.acoustic.clone()).await;
             let mut next = next;
             next.hands.enabled = hands_snap.enabled;
             next.hands.mode = hands_snap.mode;
+            next.acoustic.enabled = acoustic_snap.enabled;
+            next.acoustic.mode = acoustic_snap.mode;
             hub.update_hands(hands_snap, true, true);
+            hub.update_acoustic(acoustic_snap, true, true);
             let (prev_audio, next_audio) = audio.update_config(next.audio.clone());
             if !prev_audio && next_audio && currently_worn {
                 let audio_clone = audio.clone();
@@ -482,6 +570,7 @@ async fn run_x1_tcp_session(
     audio: &Arc<AudioManager>,
     parallax: &Arc<ParallaxManager>,
     hands_mgr: &Arc<HandsManager>,
+    acoustic_mgr: &Arc<AcousticManager>,
     glasses_connected: &AtomicBool,
     ctrl_rx: &mut mpsc::UnboundedReceiver<DaemonControl>,
     shut_rx: &mut watch::Receiver<bool>,
@@ -528,6 +617,7 @@ async fn run_x1_tcp_session(
             worn: worn.snapshot(),
             pose: None,
             hands: hub.current_hands(),
+            acoustic: hub.current_acoustic(),
         },
         true,
     );
@@ -554,6 +644,7 @@ async fn run_x1_tcp_session(
                 audio,
                 parallax,
                 hands_mgr,
+                acoustic_mgr,
                 hub,
                 glasses_connected,
                 Some(&mut fusion),
@@ -584,6 +675,7 @@ async fn run_x1_tcp_session(
                     audio,
                     parallax,
                     hands_mgr,
+                    acoustic_mgr,
                     hub,
                     glasses_connected,
                     Some(&mut fusion),
@@ -669,6 +761,7 @@ async fn run_x1_tcp_session(
                     worn: worn.snapshot(),
                     pose: latest_pose.clone(),
                     hands: hub.current_hands(),
+                    acoustic: hub.current_acoustic(),
                 },
                 true,
             );
@@ -687,6 +780,7 @@ async fn run_hid_session(
     audio: &Arc<AudioManager>,
     parallax: &Arc<ParallaxManager>,
     hands_mgr: &Arc<HandsManager>,
+    acoustic_mgr: &Arc<AcousticManager>,
     glasses_connected: &AtomicBool,
     ctrl_rx: &mut mpsc::UnboundedReceiver<DaemonControl>,
     shut_rx: &mut watch::Receiver<bool>,
@@ -728,6 +822,7 @@ async fn run_hid_session(
             worn: worn.snapshot(),
             pose: None,
             hands: hub.current_hands(),
+            acoustic: hub.current_acoustic(),
         },
         true,
     );
@@ -773,6 +868,7 @@ async fn run_hid_session(
                             worn: worn.snapshot(),
                             pose: Some(PoseSnapshot::from_fused(fused, s.mag_ut)),
                             hands: hub.current_hands(),
+                            acoustic: hub.current_acoustic(),
                         },
                         true,
                     );
@@ -787,6 +883,7 @@ async fn run_hid_session(
                     audio,
                     parallax,
                     hands_mgr,
+                    acoustic_mgr,
                     hub,
                     glasses_connected,
                     Some(&mut fusion),
@@ -803,6 +900,8 @@ async fn run_hid_session(
     }
 
     stop.store(true, Ordering::Relaxed);
+    // Drop receiver before joining so a producer blocked on `blocking_send` unblocks immediately!
+    drop(sample_rx);
     let _ = handle.join();
 }
 
@@ -981,10 +1080,12 @@ mod tests {
         cfg.audio.follow_me = false;
         cfg.parallax.enabled = false;
         cfg.hands.enabled = false;
+        cfg.acoustic.enabled = false;
 
         let (hub, mut ctrl_rx) = IpcHub::new(60.0);
         let glasses_connected = Arc::new(AtomicBool::new(true));
         let (hands_mgr, _hands_rx) = HandsManager::new(cfg.hands.clone(), glasses_connected.clone());
+        let (acoustic_mgr, _acoustic_rx) = AcousticManager::new(cfg.acoustic.clone());
         let idle = Arc::new(IdleManager::with_marker_path(
             cfg.idle.clone(),
             std::env::temp_dir().join(format!("holos-e2e-{}.idle", std::process::id())),
@@ -1025,6 +1126,7 @@ mod tests {
                 &audio,
                 &parallax,
                 &hands_mgr,
+                &acoustic_mgr,
                 &glasses_connected,
                 &mut ctrl_rx,
                 &mut shut_rx,

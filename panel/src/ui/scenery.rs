@@ -6,7 +6,9 @@ use rune::{
 };
 
 use super::icons;
-use crate::model::{COLOR_STANDARD, GestureState, Glasses, Hands, Pose, Style, TrackedHand};
+use crate::model::{
+    Acoustic, COLOR_STANDARD, GestureState, Glasses, Hands, Pose, Style, TrackedHand, human_sound_name,
+};
 use crate::theme::{GLIDE, LABEL, Look, NOTE, STRONG, digits};
 
 /// Fills its parent, under what comes after it.
@@ -506,4 +508,146 @@ pub fn hands_view(l: &Look, on: bool, hands: Option<&Hands>, guard: Option<f32>)
             .child(text(name).key("text").font(LABEL).color(l.ink))
             .pin(None, Some(10.0), Some(10.0), None)
     }))
+}
+
+const ACOUSTIC_HEIGHT: f32 = 172.0;
+
+/// Live microphone VU meter, adaptive noise floor marker, hold state, and last trigger badge.
+/// Audio is never kept or recorded; distinguishes daemon-offline from confirmed mic-off.
+pub fn acoustic_view(l: &Look, daemon_up: bool, on: bool, acoustic: Option<&Acoustic>) -> El {
+    let nothing = Acoustic::default();
+    let a = acoustic.filter(|_| daemon_up && on).unwrap_or(&nothing);
+    let broken = daemon_up && on && a.error.is_some();
+
+    let state = if !daemon_up {
+        "Microphone state unknown"
+    } else if !on {
+        "Microphone off · Private"
+    } else if broken {
+        "The microphone isn't listening"
+    } else if !a.active {
+        "Starting the microphone"
+    } else if let Some(ref hold) = a.active_hold {
+        return acoustic_active_card(
+            l,
+            a,
+            format!("Holding: {}", human_sound_name(hold)),
+            Some(format!("Hold · {} · {} ms", human_sound_name(hold), a.hold_duration_ms)),
+            true,
+        );
+    } else if let Some(ref last) = a.last_trigger {
+        return acoustic_active_card(
+            l,
+            a,
+            format!("Last trigger: {} ({} ms)", human_sound_name(&last.sound), last.latency_ms),
+            Some(format!("{} · {} ms", human_sound_name(&last.sound), last.latency_ms)),
+            false,
+        );
+    } else {
+        "Listening for mouth sounds"
+    };
+
+    if daemon_up && on && !broken && a.active {
+        return acoustic_active_card(l, a, state.to_owned(), None, false);
+    }
+
+    let (picture, light) = if broken || !daemon_up { (&icons::WARNING, l.warn) } else { (&icons::ACOUSTIC, l.muted) };
+    let words = col()
+        .key("empty")
+        .a11y_hidden()
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .px(16.0)
+        .child(icon(picture, 26.0).key("icon").color(light))
+        .child(text(state).key("words").font(STRONG).color(l.ink).max_w_full().align(rune::Align::Center).wrap())
+        .children((daemon_up && !on).then(|| {
+            let note = "Audio stays local, never recorded, and the mic releases immediately when off.";
+            text(note).key("note").font(NOTE).color(l.muted).max_w_full().align(rune::Align::Center).wrap()
+        }));
+
+    el().key("acoustic-view")
+        .role("img")
+        .label(state)
+        .h(ACOUSTIC_HEIGHT)
+        .w_full()
+        .center()
+        .radius(11.0)
+        .clip_rounded(11.0)
+        .fill(l.card)
+        .child(words)
+}
+
+fn acoustic_active_card(l: &Look, a: &Acoustic, label: String, badge: Option<String>, holding: bool) -> El {
+    let level_norm = ((a.level_db + 64.0) / 64.0).clamp(0.0, 1.0);
+    let floor_norm = ((a.noise_floor_db + 64.0) / 64.0).clamp(0.0, 1.0);
+    let snr = a.level_db - a.noise_floor_db;
+    let hot = holding || snr >= 10.0;
+    let (track, fill_col, floor_col, speck) = (
+        l.ink.alpha(0.09),
+        if holding { l.warn } else if hot { l.accent } else { l.accent.alpha(0.55) },
+        l.ink.alpha(0.55),
+        l.ink.alpha(0.06),
+    );
+    let meter = canvas_with(move |[w, h], _| {
+        let mut s = Shape::new();
+        const STEP: f32 = 20.0;
+        for row in 0..(h / STEP) as usize + 1 {
+            for column in 0..(w / STEP) as usize + 1 {
+                s = dot(s, [(column as f32 + 0.5) * STEP, (row as f32 + 0.5) * STEP], 0.8, speck);
+            }
+        }
+        let pad_x = 20.0;
+        let bar_w = (w - pad_x * 2.0).max(20.0);
+        let bar_h = 16.0;
+        let bar_y = h * 0.54 - bar_h / 2.0;
+        s = s.rounded_rect([pad_x, bar_y, bar_w, bar_h], 8.0, track);
+        let fill_w = (bar_w * level_norm).max(if level_norm > 0.01 { 8.0 } else { 0.0 });
+        if fill_w > 0.0 {
+            s = s.rounded_rect([pad_x, bar_y, fill_w, bar_h], 8.0, fill_col);
+        }
+        let fx = pad_x + bar_w * floor_norm;
+        s = s.line([fx, bar_y - 6.0], [fx, bar_y + bar_h + 6.0], 1.5, LineCap::Round, floor_col);
+        s
+    });
+
+    let pill = |key: &'static str, fill: Color| {
+        row().key(key).a11y_hidden().h(22.0).px(9.0).gap(7.0).items_center().radius(7.0).fill(fill)
+    };
+    let (status_text, light) = match a.suppressed_reason.as_deref() {
+        Some("typing_guard") => ("Typing guard".to_owned(), l.warn),
+        Some("speech_guard") => ("Speech guard".to_owned(), l.warn),
+        _ => (format!("Live · {:.0} dB floor", a.noise_floor_db), l.good),
+    };
+    let status = pill("status", l.page.mix(l.ink, 0.10))
+        .child(el().key("light").size(6.0, 6.0).radius(3.0).fill(light))
+        .child(text(status_text).key("text").font(digits(LABEL)).color(l.ink));
+
+    let hint = text(format!("Level {:.0} dB · Adaptive floor {:.0} dB", a.level_db, a.noise_floor_db))
+        .key("hint")
+        .a11y_hidden()
+        .font(digits(NOTE))
+        .color(l.muted);
+
+    let mut view = el()
+        .key("acoustic-view")
+        .role("img")
+        .label(label)
+        .h(ACOUSTIC_HEIGHT)
+        .w_full()
+        .radius(11.0)
+        .clip_rounded(11.0)
+        .fill(l.card)
+        .child(behind(meter).key("meter").a11y_hidden())
+        .child(status.pin(Some(10.0), Some(10.0), None, None))
+        .child(hint.pin(Some(20.0), None, None, Some(14.0)));
+
+    if let Some(b) = badge {
+        view = view.child(
+            pill("trigger", l.page.mix(if holding { l.warn } else { l.accent }, 0.30))
+                .child(text(b).key("text").font(LABEL).color(l.ink))
+                .pin(None, Some(10.0), Some(10.0), None),
+        );
+    }
+    view
 }

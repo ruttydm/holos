@@ -93,11 +93,22 @@ export const defaultSenseSocketPath = resolveHolosSocketPath;
 export function compactSenseMessage(rawObj) {
   if (!rawObj || typeof rawObj !== "object") return null;
   if (rawObj.type === "event") {
+    // Strip desktop shell command arguments after ':' so local command details never leak to WebSocket pages.
+    let detail = null;
+    if (typeof rawObj.detail === "string") {
+      const evName = rawObj.event || "";
+      if (evName === "acoustic_triggered" || evName === "gesture_triggered") {
+        detail = rawObj.detail.split(":")[0];
+      } else {
+        detail = rawObj.detail;
+      }
+    }
     return {
       type: "event",
       event: rawObj.event || "unknown",
       connected: !!rawObj.connected,
       worn: rawObj.worn ?? null,
+      detail,
       ts: rawObj.ts_ms ?? Date.now(),
     };
   }
@@ -129,6 +140,24 @@ export function compactHandsMessage(rawObj) {
     sleeping: !!h.sleeping,
     hands: Array.isArray(h.hands) ? h.hands : [],
     gesture: h.gesture ?? null,
+    ts: rawObj.ts_ms ?? Date.now(),
+  };
+}
+
+export function compactAcousticMessage(rawObj) {
+  const a = rawObj?.acoustic;
+  if (rawObj?.type !== "state" || !a || typeof a !== "object" || Array.isArray(a)) return null;
+  return {
+    type: "acoustic",
+    enabled: a.enabled === true,
+    active: a.active === true,
+    mode: a.mode ?? "desktop",
+    listening: a.listening === true,
+    noise_floor_db: Number.isFinite(a.noise_floor_db) ? a.noise_floor_db : -65,
+    level_db: Number.isFinite(a.level_db) ? a.level_db : -96,
+    last_trigger: a.last_trigger ?? null,
+    active_hold: typeof a.active_hold === "string" ? a.active_hold : null,
+    hold_duration_ms: Number.isFinite(a.hold_duration_ms) ? a.hold_duration_ms : 0,
     ts: rawObj.ts_ms ?? Date.now(),
   };
 }
@@ -173,6 +202,7 @@ export class SenseWsBridge {
     this.stopped = false;
     this.lastPoseJson = null;
     this.lastHandsJson = null;
+    this.lastAcousticJson = null;
     this.screenJson = null;
   }
 
@@ -222,7 +252,7 @@ export class SenseWsBridge {
         sock.write(
           JSON.stringify({
             cmd: "subscribe", rate_hz: this.rateHz, events_only: false,
-            topics: ["pose", "hands", "gestures"],
+            topics: ["pose", "hands", "gestures", "acoustic"],
           }) + "\n"
         );
       } catch {}
@@ -249,6 +279,11 @@ export class SenseWsBridge {
             this.broadcast(this.lastHandsJson);
             this._useSpatialHands(parsed.hands);
           }
+          const acoustic = compactAcousticMessage(parsed);
+          if (acoustic) {
+            this.lastAcousticJson = JSON.stringify(acoustic);
+            this.broadcast(this.lastAcousticJson);
+          }
         } catch {
           // Ignore partial or malformed lines
         }
@@ -261,6 +296,10 @@ export class SenseWsBridge {
         if (this.lastHandsJson) {
           this.lastHandsJson = null;
           this.broadcast(JSON.stringify(compactHandsMessage({ type: "state", hands: {} })));
+        }
+        if (this.lastAcousticJson) {
+          this.lastAcousticJson = null;
+          this.broadcast(JSON.stringify(compactAcousticMessage({ type: "state", acoustic: {} })));
         }
       }
       if (!this.stopped && !this.reconnectTimer) {
@@ -330,7 +369,7 @@ export class SenseWsBridge {
     socket.setNoDelay(true);
     this.clients.add(socket);
 
-    for (const json of [this.screenJson, this.lastPoseJson, this.lastHandsJson]) {
+    for (const json of [this.screenJson, this.lastPoseJson, this.lastHandsJson, this.lastAcousticJson]) {
       if (!json) continue;
       try {
         socket.write(encodeWsFrame(json));

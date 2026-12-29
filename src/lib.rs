@@ -1,3 +1,4 @@
+pub mod acoustic;
 pub mod actions;
 pub mod config;
 pub mod control;

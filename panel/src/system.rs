@@ -27,6 +27,7 @@ use crate::theme::Palette;
 /// The daemon's command, and the one for the screens.
 pub const HOLOS: &str = "holos";
 pub const DISPLAY: &str = "holos-display";
+pub const TERMINAL_LAUNCH: &str = "omarchy-launch-floating-terminal-with-presentation";
 
 /// What they were called before Holos.
 fn old_name(program: &str) -> Option<&'static str> {
@@ -101,6 +102,8 @@ pub struct Command {
     pub settles: Duration,
     /// It takes long and has nothing to do with the other changes, so they don't wait for it.
     pub aside: bool,
+    /// Spawns a separate interactive window (e.g. calibration terminal) and returns immediately.
+    pub detached: bool,
 }
 
 impl Command {
@@ -113,6 +116,7 @@ impl Command {
             reads,
             settles: Duration::ZERO,
             aside: false,
+            detached: false,
         }
     }
     /// The last argument is the setting's new value.
@@ -132,6 +136,10 @@ impl Command {
         self.aside = true;
         self
     }
+    pub fn detached(mut self) -> Self {
+        self.detached = true;
+        self
+    }
     pub fn replugs(&self) -> bool {
         self.settles == REPLUG
     }
@@ -144,6 +152,16 @@ impl Command {
     }
 
     fn run(&self) -> Result<(), String> {
+        if self.detached {
+            return std::process::Command::new(self.program)
+                .args(&self.args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Couldn't launch {}: {e}", self.program));
+        }
         let out = output(self.program, &self.args).map_err(|e| format!("Couldn't run {}: {e}", self.program))?;
         if out.status.success() {
             return Ok(());
@@ -378,7 +396,7 @@ impl System {
                 }
                 Ok(Line::Event { event }) => match event.as_str() {
                     "connected" | "disconnected" => self.read(&Source::ALL),
-                    "config_reloaded" | "hands_state_changed" => {
+                    "config_reloaded" | "hands_state_changed" | "acoustic_state_changed" => {
                         self.read(&[Source::Config]);
                         // States over the asked rate are dropped, and when the camera stops there
                         // is no later one. This gets the one that counts.

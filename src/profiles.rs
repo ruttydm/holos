@@ -4,6 +4,7 @@
 //! - Host display preferences (`holos-display` / `xreal`: scale, refresh rate, laptop auto)
 //! - Holos automation, parallax, and standalone/AR hand-tracking preferences
 
+use crate::acoustic::AcousticMode;
 use crate::config::AppConfig;
 use crate::control::{
     AutoShutdown, DimmerMode, GlassesCommand, GlassesControlClient, GlassesState,
@@ -109,6 +110,12 @@ pub struct Profile {
     pub hands_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hands_mode: Option<HandsMode>,
+
+    // Standalone / AR acoustic triggers
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acoustic_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acoustic_mode: Option<AcousticMode>,
 }
 
 fn config_root() -> PathBuf {
@@ -223,6 +230,8 @@ pub async fn capture_live_profile(
         laptop_screen_off_if_auto: Some(cfg.actions.on_put_on.laptop_screen_off_if_auto),
         hands_enabled: Some(cfg.hands.enabled),
         hands_mode: Some(cfg.hands.mode),
+        acoustic_enabled: Some(cfg.acoustic.enabled),
+        acoustic_mode: Some(cfg.acoustic.mode),
     }
 }
 
@@ -467,6 +476,14 @@ pub async fn apply_profile(
     }
     if let Some(v) = profile.hands_mode {
         cfg.hands.mode = v;
+        cfg_changed = true;
+    }
+    if let Some(v) = profile.acoustic_enabled {
+        cfg.acoustic.enabled = v;
+        cfg_changed = true;
+    }
+    if let Some(v) = profile.acoustic_mode {
+        cfg.acoustic.mode = v;
         cfg_changed = true;
     }
     if cfg_changed {

@@ -1,4 +1,9 @@
 use clap::{Parser, Subcommand};
+use holos::acoustic::{
+    AcousticMode, capture as acoustic_capture,
+    profile::{AcousticProfile, sanitize_sound_name},
+    train::{TrainOptions, render_vu_bar, run_local_meter, run_train_wizard},
+};
 use holos::config::AppConfig;
 use holos::control::{
     AutoShutdown, DimmerMode, GlassesCommand, GlassesControlClient, GlassesState, ScreenStepResult,
@@ -82,6 +87,11 @@ enum Commands {
     Hands {
         #[command(subcommand)]
         action: HandsCmd,
+    },
+    /// Control offline non-language vocal & mouth-sound triggers (click, double-click, pop, hiss)
+    Acoustic {
+        #[command(subcommand)]
+        action: AcousticCmd,
     },
     /// Inspect supported multi-brand AR glasses drivers and currently detected hardware
     Drivers {
@@ -208,6 +218,102 @@ enum HandsCmd {
 }
 
 #[derive(Subcommand)]
+enum AcousticCmd {
+    /// Show current acoustic trigger status, active mic, noise floor, and trained sounds
+    Status {
+        #[arg(long, short = 'H')]
+        human: bool,
+    },
+    /// Enable acoustic mouth-sound triggers (works standalone on bare laptop or with glasses)
+    On {
+        /// Interaction mode: desktop, spatial, or passthrough
+        #[arg(long)]
+        mode: Option<String>,
+        /// Show an Omarchy OSD confirmation banner
+        #[arg(long)]
+        osd: bool,
+        /// Also persist enabled state to config.toml
+        #[arg(long)]
+        save: bool,
+    },
+    /// Disable acoustic triggers immediately (closes microphone stream)
+    Off {
+        #[arg(long)]
+        osd: bool,
+        #[arg(long)]
+        save: bool,
+    },
+    /// Toggle acoustic triggers on/off (ideal for a Hyprland hotkey)
+    Toggle {
+        #[arg(long)]
+        osd: bool,
+        #[arg(long)]
+        save: bool,
+    },
+    /// Switch acoustic mode: desktop (laptop shortcuts), spatial (3D Holofacts/CAD), passthrough
+    Mode {
+        mode: String,
+        #[arg(long)]
+        save: bool,
+    },
+    /// List available PipeWire / PulseAudio microphone input sources
+    Devices {
+        #[arg(long)]
+        json: bool,
+        /// Also include `.monitor` output monitor sources
+        #[arg(long)]
+        all: bool,
+    },
+    /// Calibrate a personal sound class (`click`, `pop`, `hiss`, `whistle`, `keyboard`/`noise`, or custom)
+    Train {
+        /// Sound name (e.g. click, pop, hiss, whistle, keyboard, snap)
+        sound: String,
+        /// Number of calibration samples to record (3..=40)
+        #[arg(long, short = 'n', default_value_t = 12)]
+        samples: usize,
+        /// Explicit PipeWire source name (defaults to config `acoustic.device` / system default mic)
+        #[arg(long)]
+        device: Option<String>,
+        /// Force sustained-hold calibration mode instead of discrete transient
+        #[arg(long)]
+        sustained: bool,
+        /// Append new samples to existing calibration instead of replacing
+        #[arg(long)]
+        append: bool,
+        /// Remove this sound class from the personal profile
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Inspect or manage your local calibrated acoustic sound profile
+    Profile {
+        #[command(subcommand)]
+        action: Option<AcousticProfileCmd>,
+    },
+    /// Live terminal VU meter, noise-floor gauge, and real-time trigger event readout
+    Test {
+        /// Capture directly in this terminal instead of reading from the daemon socket
+        #[arg(long)]
+        local: bool,
+        /// Optional explicit PipeWire source when using `--local`
+        #[arg(long)]
+        device: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AcousticProfileCmd {
+    /// List all trained sound classes in ~/.local/share/holos/acoustic/profile.json
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete one trained sound class
+    Delete { sound: String },
+    /// Clear the entire personal acoustic profile (falls back to built-in detectors)
+    Reset,
+}
+
+#[derive(Subcommand)]
 enum DriversCmd {
     /// List all supported multi-brand AR glasses models (XREAL, VITURE, Rokid, RayNeo)
     List {
@@ -276,6 +382,9 @@ async fn main() -> ExitCode {
         Commands::Config { action } => cmd_config(action, &mut cfg, &cfg_path, &sock_path).await,
         Commands::Glasses { action } => cmd_glasses(action, &cfg, &sock_path).await,
         Commands::Hands { action } => cmd_hands(action, &mut cfg, &cfg_path, &sock_path).await,
+        Commands::Acoustic { action } => {
+            cmd_acoustic(action, &mut cfg, &cfg_path, &sock_path).await
+        }
         Commands::Drivers { action } => cmd_drivers(action, cfg.daemon.imu_port),
         Commands::Profile { action } => cmd_profile(action, &mut cfg, &cfg_path, &sock_path).await,
         Commands::View { args } => cmd_view(&args).await,
@@ -732,6 +841,523 @@ async fn cmd_hands(
                                 "\rhands={count} | mode={:<11} | gesture={:<16} | pinch={pinch:.2} | {fps:4.1} fps   ",
                                 h["mode"].as_str().unwrap_or("?"),
                                 g,
+                            );
+                            let _ = stdout.flush();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            println!();
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_acoustic(
+    action: AcousticCmd,
+    cfg: &mut AppConfig,
+    cfg_path: &std::path::Path,
+    sock_path: &PathBuf,
+) -> Result<(), String> {
+    match action {
+        AcousticCmd::Status { human } => {
+            let state = read_daemon_state(sock_path).await.ok();
+            let sources = acoustic_capture::list_audio_sources(false);
+            let prof = AcousticProfile::load_default();
+            let profile_sounds = prof.positive_sound_names();
+            let acoustic_val = state
+                .as_ref()
+                .and_then(|v| v.get("acoustic").cloned())
+                .unwrap_or_else(|| {
+                    serde_json::json!({
+                        "enabled": cfg.acoustic.enabled,
+                        "active": false,
+                        "mode": cfg.acoustic.mode.as_str(),
+                        "source": "none",
+                        "listening": false,
+                        "noise_floor_db": -65.0,
+                        "level_db": -96.0,
+                        "profile_sounds": profile_sounds,
+                        "hold_duration_ms": 0,
+                    })
+                });
+            if human {
+                println!(
+                    "Holos Acoustic: {} (mode={}, source={}, floor={:.1} dB)",
+                    if acoustic_val["enabled"].as_bool().unwrap_or(false) {
+                        "ON"
+                    } else {
+                        "OFF"
+                    },
+                    acoustic_val["mode"].as_str().unwrap_or("desktop"),
+                    acoustic_val["source"].as_str().unwrap_or("none"),
+                    acoustic_val["noise_floor_db"].as_f64().unwrap_or(-65.0),
+                );
+                println!(
+                    "Profile       : {} ({})",
+                    if prof.classes.is_empty() {
+                        "built-in detectors only — personalize with `holos acoustic train click`"
+                            .into()
+                    } else {
+                        prof.classes
+                            .values()
+                            .map(|c| {
+                                format!(
+                                    "{}({}{})",
+                                    c.name,
+                                    c.samples.len(),
+                                    if c.negative { ", reject" } else { "" }
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    },
+                    AcousticProfile::default_path().display()
+                );
+                if let Some(last) = acoustic_val.get("last_trigger").filter(|v| v.is_object()) {
+                    println!(
+                        "Last Trigger  : {} (conf={:.0}%, latency={} ms)",
+                        last["sound"].as_str().unwrap_or("?"),
+                        last["confidence"].as_f64().unwrap_or(0.0) * 100.0,
+                        last["latency_ms"].as_u64().unwrap_or(0),
+                    );
+                }
+                if let Some(hold) = acoustic_val.get("active_hold").and_then(|v| v.as_str()) {
+                    println!(
+                        "Active Hold   : {} ({} ms)",
+                        hold,
+                        acoustic_val["hold_duration_ms"].as_u64().unwrap_or(0)
+                    );
+                }
+                println!(
+                    "Microphones   : {}",
+                    if sources.is_empty() {
+                        "none detected".into()
+                    } else {
+                        sources
+                            .iter()
+                            .map(|s| {
+                                format!(
+                                    "{}{} ({})",
+                                    if s.is_default { "*" } else { "" },
+                                    s.name,
+                                    s.description
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }
+                );
+                if let Some(err) = acoustic_val.get("error").and_then(|e| e.as_str()) {
+                    println!("Error         : {err}");
+                }
+            } else {
+                let out = serde_json::json!({
+                    "acoustic": acoustic_val,
+                    "profile_path": AcousticProfile::default_path(),
+                    "profile_classes": prof.classes.len(),
+                    "sources": sources,
+                });
+                println!("{out}");
+            }
+            Ok(())
+        }
+        AcousticCmd::On { mode, osd, save } => {
+            let parsed_mode = match mode {
+                Some(ref s) => Some(AcousticMode::parse_str(s).ok_or_else(|| {
+                    format!("invalid mode '{s}' (use desktop, spatial, or passthrough)")
+                })?),
+                None => None,
+            };
+            if save {
+                cfg.acoustic.enabled = true;
+                if let Some(m) = parsed_mode {
+                    cfg.acoustic.mode = m;
+                }
+                cfg.save(cfg_path)?;
+            }
+            let payload = serde_json::json!({
+                "cmd": "acoustic_set",
+                "enabled": true,
+                "mode": parsed_mode,
+                "persisted": save,
+            });
+            let daemon_ok = match send_daemon_json(sock_path, &payload, "acoustic_set").await {
+                Ok(()) => true,
+                Err(e) if !save => return Err(e),
+                Err(_) => false,
+            };
+            let eff_mode = parsed_mode.unwrap_or(cfg.acoustic.mode);
+            if osd && daemon_ok {
+                let msg = format!("Holos Acoustic: ON ({})", eff_mode.as_str());
+                spawn_detached("omarchy", &["osd", "-i", "microphone", "-m", &msg]);
+            } else if !daemon_ok {
+                eprintln!(
+                    "holos: saved acoustic.enabled = true to {}, but the Holos daemon is not reachable",
+                    cfg_path.display()
+                );
+            }
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "enabled": true,
+                    "mode": eff_mode.as_str(),
+                    "daemon_updated": daemon_ok,
+                })
+            );
+            Ok(())
+        }
+        AcousticCmd::Off { osd, save } => {
+            if save {
+                cfg.acoustic.enabled = false;
+                cfg.save(cfg_path)?;
+            }
+            let payload = serde_json::json!({
+                "cmd": "acoustic_set",
+                "enabled": false,
+                "persisted": save,
+            });
+            let daemon_ok = match send_daemon_json(sock_path, &payload, "acoustic_set").await {
+                Ok(()) => true,
+                Err(e) if !save => return Err(e),
+                Err(_) => false,
+            };
+            if osd && daemon_ok {
+                spawn_detached(
+                    "omarchy",
+                    &["osd", "-i", "microphone-muted", "-m", "Holos Acoustic: OFF"],
+                );
+            } else if !daemon_ok {
+                eprintln!(
+                    "holos: saved acoustic.enabled = false to {}, but could not confirm live daemon shutdown",
+                    cfg_path.display()
+                );
+            }
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "enabled": false,
+                    "daemon_updated": daemon_ok,
+                })
+            );
+            Ok(())
+        }
+        AcousticCmd::Toggle { osd, save } => {
+            let currently = read_daemon_state(sock_path)
+                .await?
+                .get("acoustic")
+                .and_then(|a| a["enabled"].as_bool())
+                .unwrap_or(cfg.acoustic.enabled);
+            let next = !currently;
+            if save {
+                cfg.acoustic.enabled = next;
+                cfg.save(cfg_path)?;
+            }
+            let payload = serde_json::json!({
+                "cmd": "acoustic_set",
+                "enabled": next,
+                "persisted": save,
+            });
+            send_daemon_json(sock_path, &payload, "acoustic_set").await?;
+            if osd {
+                let (icon, msg) = if next {
+                    (
+                        "microphone",
+                        format!("Holos Acoustic: ON ({})", cfg.acoustic.mode.as_str()),
+                    )
+                } else {
+                    ("microphone-muted", "Holos Acoustic: OFF".to_string())
+                };
+                spawn_detached("omarchy", &["osd", "-i", icon, "-m", &msg]);
+            }
+            println!("{}", serde_json::json!({ "ok": true, "enabled": next }));
+            Ok(())
+        }
+        AcousticCmd::Mode { mode, save } => {
+            let parsed = AcousticMode::parse_str(&mode).ok_or_else(|| {
+                format!("invalid mode '{mode}' (use desktop, spatial, or passthrough)")
+            })?;
+            if save {
+                cfg.acoustic.mode = parsed;
+                cfg.save(cfg_path)?;
+            }
+            let payload = serde_json::json!({
+                "cmd": "acoustic_set",
+                "mode": parsed,
+                "persisted": save,
+            });
+            let daemon_ok = match send_daemon_json(sock_path, &payload, "acoustic_set").await {
+                Ok(()) => true,
+                Err(e) if !save => return Err(e),
+                Err(_) => false,
+            };
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "mode": parsed.as_str(),
+                    "daemon_updated": daemon_ok,
+                })
+            );
+            Ok(())
+        }
+        AcousticCmd::Devices { json, all } => {
+            let sources = acoustic_capture::list_audio_sources(all);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&sources).unwrap_or_else(|_| "[]".into())
+                );
+            } else if sources.is_empty() {
+                println!("No PipeWire / PulseAudio capture sources found via `pactl`.");
+            } else {
+                for s in sources {
+                    let star = if s.is_default { "*" } else { " " };
+                    println!(
+                        "{star} {:<44} {:<10} {} ({})",
+                        s.name, s.state, s.description, s.sample_spec
+                    );
+                }
+            }
+            Ok(())
+        }
+        AcousticCmd::Train {
+            sound,
+            samples,
+            device,
+            sustained,
+            append,
+            clear,
+        } => {
+            // Pause live daemon acoustic dispatch during calibration so training clicks never
+            // accidentally switch workspaces or trigger media commands.
+            let was_live_enabled = if clear {
+                false
+            } else {
+                read_daemon_state(sock_path)
+                    .await
+                    .ok()
+                    .and_then(|v| v["acoustic"]["enabled"].as_bool())
+                    .unwrap_or(false)
+            };
+            if was_live_enabled {
+                let _ = send_daemon_json(
+                    sock_path,
+                    &serde_json::json!({ "cmd": "acoustic_set", "enabled": false }),
+                    "acoustic_set",
+                )
+                .await;
+            }
+
+            let opts = TrainOptions {
+                sound,
+                samples,
+                sustained: sustained.then_some(true),
+                device,
+                append,
+                clear,
+            };
+            let acoustic_cfg = cfg.acoustic.clone();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_sig = stop.clone();
+            let sig_task = tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                stop_sig.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            let train_res =
+                tokio::task::spawn_blocking(move || run_train_wizard(&opts, &acoustic_cfg, stop))
+                    .await
+                    .map_err(|e| format!("Calibration task failed: {e}"));
+            sig_task.abort();
+
+            let daemon_reloaded = try_notify_daemon(sock_path, "reload_config").await;
+            if was_live_enabled {
+                let _ = send_daemon_json(
+                    sock_path,
+                    &serde_json::json!({ "cmd": "acoustic_set", "enabled": true }),
+                    "acoustic_set",
+                )
+                .await;
+            }
+
+            let summary = train_res??;
+            if summary.samples_collected == 0 {
+                println!(
+                    "Cleared `{}` from {} (daemon_reloaded={})",
+                    summary.sound,
+                    summary.profile_path.display(),
+                    daemon_reloaded
+                );
+            } else {
+                println!(
+                    "Saved `{}` ({} new, {} total samples · consistency {}%) -> {}",
+                    summary.sound,
+                    summary.samples_collected,
+                    summary.total_samples,
+                    summary.consistency_pct,
+                    summary.profile_path.display()
+                );
+                if !summary.negative
+                    && !matches!(
+                        summary.sound.as_str(),
+                        "click" | "pop" | "hiss" | "whistle"
+                    )
+                {
+                    println!(
+                        "Tip: bind `{}` in ~/.config/holos/config.toml under [acoustic.desktop_bindings.custom].",
+                        summary.sound
+                    );
+                }
+                if daemon_reloaded {
+                    println!("Reloaded running Holos daemon with updated acoustic profile.");
+                }
+            }
+            Ok(())
+        }
+        AcousticCmd::Profile { action } => {
+            let path = AcousticProfile::default_path();
+            match action.unwrap_or(AcousticProfileCmd::List { json: false }) {
+                AcousticProfileCmd::List { json } => {
+                    let prof = AcousticProfile::load(&path)?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&prof).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else if prof.classes.is_empty() {
+                        println!(
+                            "No personal sounds trained yet ({}).",
+                            path.display()
+                        );
+                        println!(
+                            "Train your mic in ~15 seconds with: `holos acoustic train click` or `holos acoustic train keyboard`"
+                        );
+                    } else {
+                        println!(
+                            "Profile: {} (source: {})",
+                            path.display(),
+                            prof.source_hint.as_deref().unwrap_or("any")
+                        );
+                        for c in prof.classes.values() {
+                            let kind = if c.negative {
+                                "reject"
+                            } else if c.sustained {
+                                "hold"
+                            } else {
+                                "trigger"
+                            };
+                            println!(
+                                "  {:<16} {:<8} {:>2} samples  consistency {:>3.0}%",
+                                c.name,
+                                kind,
+                                c.samples.len(),
+                                c.consistency_score() * 100.0
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                AcousticProfileCmd::Delete { sound } => {
+                    let canonical = sanitize_sound_name(&sound);
+                    let mut prof = AcousticProfile::load(&path)?;
+                    if prof.classes.remove(&canonical).is_none() {
+                        return Err(format!("sound '{sound}' is not in the acoustic profile"));
+                    }
+                    prof.save(&path)?;
+                    let reloaded = try_notify_daemon(sock_path, "reload_config").await;
+                    println!(
+                        "{}",
+                        serde_json::json!({ "ok": true, "deleted": canonical, "reloaded": reloaded })
+                    );
+                    Ok(())
+                }
+                AcousticProfileCmd::Reset => {
+                    let prof = AcousticProfile::default();
+                    prof.save(&path)?;
+                    let reloaded = try_notify_daemon(sock_path, "reload_config").await;
+                    println!(
+                        "{}",
+                        serde_json::json!({ "ok": true, "reset": true, "reloaded": reloaded })
+                    );
+                    Ok(())
+                }
+            }
+        }
+        AcousticCmd::Test { local, device } => {
+            let daemon_live = if local {
+                false
+            } else {
+                read_daemon_state(sock_path)
+                    .await
+                    .ok()
+                    .and_then(|v| v["acoustic"]["enabled"].as_bool())
+                    .unwrap_or(false)
+            };
+
+            if !daemon_live {
+                let acoustic_cfg = cfg.acoustic.clone();
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let stop_sig = stop.clone();
+                let sig_task = tokio::spawn(async move {
+                    let _ = tokio::signal::ctrl_c().await;
+                    stop_sig.store(true, std::sync::atomic::Ordering::Relaxed);
+                });
+                let res = tokio::task::spawn_blocking(move || {
+                    run_local_meter(&acoustic_cfg, device.as_deref(), stop)
+                })
+                .await
+                .map_err(|e| format!("Local meter task failed: {e}"))?;
+                sig_task.abort();
+                return res;
+            }
+
+            let stream = connect_daemon(sock_path).await?;
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            w.write_all(
+                b"{\"cmd\":\"subscribe\",\"rate_hz\":20,\"events_only\":false,\"topics\":[\"acoustic\"]}\n",
+            )
+            .await
+            .map_err(|e| format!("Write error: {e}"))?;
+            println!("Watching Holos daemon acoustic stream (Ctrl+C to exit; pass --local for direct capture)...");
+            let mut line = String::new();
+            let mut stdout = std::io::stdout();
+            loop {
+                line.clear();
+                let n = tokio::select! {
+                    _ = tokio::signal::ctrl_c() => break,
+                    res = reader.read_line(&mut line) => res.map_err(|e| format!("Read error: {e}"))?,
+                };
+                if n == 0 {
+                    break;
+                }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                    match v["type"].as_str() {
+                        Some("event") if v["event"].as_str() == Some("acoustic_triggered") => {
+                            println!(
+                                "\n[acoustic] {}",
+                                v["detail"].as_str().unwrap_or("-")
+                            );
+                        }
+                        Some("state") => {
+                            let a = &v["acoustic"];
+                            let lvl = a["level_db"].as_f64().unwrap_or(-96.0) as f32;
+                            let flr = a["noise_floor_db"].as_f64().unwrap_or(-65.0) as f32;
+                            let hold = a["active_hold"].as_str().unwrap_or("-");
+                            let guard = a["suppressed_reason"]
+                                .as_str()
+                                .map(|g| format!(" [{g}]"))
+                                .unwrap_or_default();
+                            let bar = render_vu_bar(lvl, flr, lvl - flr >= 10.0);
+                            print!(
+                                "\r{bar} {:5.1} dB | floor {:5.1} | mode={:<11} | hold={:<8}{guard}   ",
+                                lvl,
+                                flr,
+                                a["mode"].as_str().unwrap_or("?"),
+                                hold,
                             );
                             let _ = stdout.flush();
                         }
@@ -1312,6 +1938,12 @@ async fn cmd_profile(
                             p.hands_mode.unwrap_or(HandsMode::Desktop).as_str()
                         ));
                     }
+                    if p.acoustic_enabled == Some(true) {
+                        chips.push(format!(
+                            "acoustic {}",
+                            p.acoustic_mode.unwrap_or(AcousticMode::Desktop).as_str()
+                        ));
+                    }
                     println!(
                         "{marker} {id:16} {:18} [{}]{}",
                         p.name,
@@ -1368,7 +2000,22 @@ async fn cmd_profile(
             let profile = store.profiles[&resolved_id].clone();
             let applied = apply_profile(&profile, cfg, cfg_path).await?;
             let reloaded = if applied.iter().any(|s| s == "config") {
-                try_notify_daemon(sock_path, "reload_config").await
+                let ok = try_notify_daemon(sock_path, "reload_config").await;
+                // Explicitly honor acoustic_enabled / acoustic_mode in a profile even if runtime state differed.
+                if profile.acoustic_enabled.is_some() || profile.acoustic_mode.is_some() {
+                    let _ = send_daemon_json(
+                        sock_path,
+                        &serde_json::json!({
+                            "cmd": "acoustic_set",
+                            "enabled": profile.acoustic_enabled,
+                            "mode": profile.acoustic_mode,
+                            "persisted": true,
+                        }),
+                        "acoustic_set",
+                    )
+                    .await;
+                }
+                ok
             } else {
                 false
             };
@@ -1544,6 +2191,21 @@ fn print_human_status(v: &serde_json::Value) {
             fps,
         );
     }
+    if let Some(a) = v.get("acoustic") {
+        let on = a["enabled"].as_bool().unwrap_or(false);
+        let mode = a["mode"].as_str().unwrap_or("desktop");
+        let flr = a["noise_floor_db"].as_f64().unwrap_or(-65.0);
+        let hold = a["active_hold"].as_str().unwrap_or("none");
+        let last = a["last_trigger"]["sound"].as_str().unwrap_or("-");
+        println!(
+            "Acoustic: {} (mode={}, floor={:.1} dB, hold={}, last={})",
+            if on { "ON" } else { "OFF" },
+            mode,
+            flr,
+            hold,
+            last,
+        );
+    }
 }
 
 fn print_human_inline(v: &serde_json::Value) {
@@ -1557,15 +2219,27 @@ fn print_human_inline(v: &serde_json::Value) {
     } else {
         "hands:off".into()
     };
+    let a = &v["acoustic"];
+    let a_str = if a["enabled"].as_bool().unwrap_or(false) {
+        format!(
+            "mic:on({})",
+            a["active_hold"]
+                .as_str()
+                .or_else(|| a["last_trigger"]["sound"].as_str())
+                .unwrap_or("idle")
+        )
+    } else {
+        "mic:off".into()
+    };
     if !v["connected"].as_bool().unwrap_or(false) {
-        print!("\rglasses:off | {h_str}                                                     ");
+        print!("\rglasses:off | {h_str} | {a_str}                                           ");
         return;
     }
     let worn = v["worn"]["state"].as_str().unwrap_or("?");
     let e = &v["pose"]["euler_deg"];
     let hz = v["device"]["imu_hz"].as_f64().unwrap_or(0.0);
     print!(
-        "\r{:8} | yaw {:+6.1}° pitch {:+6.1}° roll {:+6.1}° | {:5.0}Hz | {h_str}   ",
+        "\r{:8} | yaw {:+6.1}° pitch {:+6.1}° roll {:+6.1}° | {:5.0}Hz | {h_str} | {a_str}   ",
         worn,
         e["yaw"].as_f64().unwrap_or(0.0),
         e["pitch"].as_f64().unwrap_or(0.0),

@@ -22,8 +22,8 @@ const HELP: &str = "Control panel for Holos multi-brand AR glasses and hand trac
 
 Usage: holos-panel [--tab NAME]
 
-  -t, --tab NAME   Page to open: glasses, hands, desktop, profiles, automation or sensors
-                   (optics, gestures, camera, sense and telemetry work too)
+  -t, --tab NAME   Page to open: glasses, hands, acoustic, desktop, profiles, automation or sensors
+                   (optics, gestures, camera, sound, mic, sense and telemetry work too)
   -h, --help       Show this";
 
 /// The page asked for on the command line.
@@ -114,6 +114,7 @@ mod arguments {
         for (names, tab) in [
             (&["glasses", "optics"][..], Tab::Glasses),
             (&["hands", "gestures", "camera"], Tab::Hands),
+            (&["acoustic", "sound", "mic", "voice"], Tab::Acoustic),
             (&["desktop", "display", "parallax"], Tab::Desktop),
             (&["profiles", "profile"], Tab::Profiles),
             (&["automation", "sense"], Tab::Automation),

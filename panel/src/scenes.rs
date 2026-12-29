@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-use crate::model::{Config, Display, GestureState, Glasses, Hands, Live, Profiles, TrackedHand};
+use crate::model::{Acoustic, Config, Display, GestureState, Glasses, Hands, Live, Profiles, TrackedHand};
 use crate::state::{Out, State, Tab};
 use crate::system::{Answer, First};
 use crate::theme::Palette;
@@ -63,6 +63,41 @@ pub const ALL: &[(&str, fn(&mut State))] = &[
         *s = unplugged(Tab::Hands);
         s.live = None;
     }),
+    ("acoustic-off", |s| *s = unplugged(Tab::Acoustic)),
+    ("acoustic-active", |s| {
+        *s = with_acoustic(
+            unplugged(Tab::Acoustic),
+            mic(json!({
+                "level_db": -28.0,
+                "noise_floor_db": -58.0,
+                "profile_sounds": ["click", "pop"],
+                "last_trigger": {"sound": "double_click", "confidence": 0.91, "latency_ms": 26, "ts_ms": 1000}
+            })),
+        );
+    }),
+    ("acoustic-hold", |s| {
+        *s = with_acoustic(
+            unplugged(Tab::Acoustic),
+            mic(json!({
+                "mode": "spatial",
+                "level_db": -24.0,
+                "noise_floor_db": -56.0,
+                "active_hold": "hiss",
+                "hold_duration_ms": 340
+            })),
+        );
+        s.config.as_mut().expect("read").assume("acoustic.mode", "spatial");
+    }),
+    ("acoustic-error", |s| {
+        *s = with_acoustic(
+            unplugged(Tab::Acoustic),
+            mic(json!({"active": false, "listening": false, "source": "none", "error": "PipeWire unavailable"})),
+        );
+    }),
+    ("acoustic-no-daemon", |s| {
+        *s = unplugged(Tab::Acoustic);
+        s.live = None;
+    }),
     ("viture", |s| *s = viture(Tab::Glasses)),
     ("viture-sensors", |s| *s = viture(Tab::Sensors)),
     ("no-daemon", |s| {
@@ -108,7 +143,7 @@ fn state(tab: Tab, glasses: Glasses, display: Display, live: Live) -> State {
 
 pub fn unplugged(tab: Tab) -> State {
     let display = read(json!({"connected": false, "laptop": "on", "mirror": "off", "auto": "on"}));
-    let live = Live { hands: Some(read(camera_off())), ..Live::default() };
+    let live = Live { hands: Some(read(camera_off())), acoustic: Some(read(mic_off())), ..Live::default() };
     state(tab, Glasses::default(), display, live)
 }
 
@@ -149,6 +184,30 @@ pub fn camera(but: serde_json::Value) -> Hands {
 pub fn with_hands(mut s: State, hands: Hands) -> State {
     s.config.as_mut().expect("read").assume("hands.enabled", hands.enabled);
     s.live.as_mut().expect("the daemon runs").hands = Some(hands);
+    s
+}
+
+fn mic_off() -> serde_json::Value {
+    json!({
+        "enabled": false, "active": false, "mode": "desktop", "source": "none", "listening": false,
+        "noise_floor_db": -65.0, "level_db": -96.0, "profile_sounds": [], "hold_duration_ms": 0
+    })
+}
+
+pub fn mic(but: serde_json::Value) -> Acoustic {
+    let mut all = mic_off();
+    let on = json!({"enabled": true, "active": true, "listening": true, "source": "omarchy_asahi_mic (pipewire-pulse)"});
+    for more in [on, but] {
+        for (key, value) in more.as_object().expect("fields") {
+            all[key] = value.clone();
+        }
+    }
+    read(all)
+}
+
+pub fn with_acoustic(mut s: State, acoustic: Acoustic) -> State {
+    s.config.as_mut().expect("read").assume("acoustic.enabled", acoustic.enabled);
+    s.live.as_mut().expect("the daemon runs").acoustic = Some(acoustic);
     s
 }
 
@@ -244,6 +303,7 @@ pub fn worn(tab: Tab) -> State {
         "device": {"product": "XREAL 1S", "interface": "enu1i1", "peer": "169.254.2.1:52998", "imu_hz": 1000.0,
             "brand": "xreal", "transport": "tcp_x1", "driver": "cdc_ncm"},
         "hands": camera_off(),
+        "acoustic": mic_off(),
         "worn": {"state": "worn", "confidence": 0.95, "source": "motion", "motion": {
             "gyro_rms": 0.0132, "raw_gyro_rms": 0.0184, "accel_std": 0.0537, "angle_excursion_deg": 0.46,
             "still_secs": 0.0, "upside_down": false}},
@@ -269,7 +329,14 @@ fn config() -> serde_json::Value {
                 "swipe_left": ["hyprctl", "dispatch", "workspace", "r-1"],
                 "swipe_right": ["hyprctl", "dispatch", "workspace", "r+1"],
                 "swipe_up": ["hyprctl", "dispatch", "togglespecialworkspace"], "swipe_down": [],
-                "open_palm_hold": ["playerctl", "play-pause"], "point_dwell": [], "wrist_dial": "auto"}}
+                "open_palm_hold": ["playerctl", "play-pause"], "point_dwell": [], "wrist_dial": "auto"}},
+        "acoustic": {"enabled": false, "mode": "desktop", "device": "auto", "vad_snr_db": 12.0,
+            "typing_guard": true, "speech_guard": true, "builtin_detectors": true,
+            "desktop_bindings": {
+                "click": [],
+                "double_click": ["hyprctl", "dispatch", "workspace", "m+1"],
+                "pop": ["omarchy-shell", "-q", "media", "pause"],
+                "hiss_start": [], "hiss_end": []}}
     })
 }
 

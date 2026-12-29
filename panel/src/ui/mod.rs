@@ -32,6 +32,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let page = match s.tab {
         Tab::Glasses => pages::glasses(s),
         Tab::Hands => pages::hands(s),
+        Tab::Acoustic => pages::acoustic(s),
         Tab::Desktop => pages::desktop(s),
         Tab::Profiles => pages::profiles(s),
         Tab::Automation => pages::automation(s),
@@ -120,12 +121,17 @@ fn status(s: &State) -> (&'static str, Color) {
             "not_worn" => ("Not worn", l.warn),
             _ => ("Connected", l.good),
         },
-        // Without glasses it is about the hands.
+        // Without glasses it is about the hands or acoustic triggers.
+        _ if s.camera_on() == Some(true) && s.mic_on() == Some(true) => ("Hands & acoustic", l.good),
         _ if s.camera_on() == Some(true) => match s.hands().is_some_and(|h| h.error.is_some()) {
             true => ("Hands not working", l.warn),
             false => ("Hands active", l.good),
         },
-        Some(live) if live.hands.is_some() => ("Standalone", l.muted),
+        _ if s.mic_on() == Some(true) => match s.acoustic().is_some_and(|a| a.error.is_some()) {
+            true => ("Mic not working", l.warn),
+            false => ("Acoustic active", l.good),
+        },
+        Some(live) if live.hands.is_some() || live.acoustic.is_some() => ("Standalone", l.muted),
         Some(_) => ("Not connected", l.muted),
     }
 }
@@ -215,6 +221,7 @@ fn tabs(s: &State, narrow: bool) -> El {
         let picture: &'static Icon = match tab {
             Tab::Glasses => &icons::GLASSES,
             Tab::Hands => &icons::HANDS,
+            Tab::Acoustic => &icons::ACOUSTIC,
             Tab::Desktop => &icons::DESKTOP,
             Tab::Profiles => &icons::PROFILES,
             Tab::Automation => &icons::AUTOMATION,

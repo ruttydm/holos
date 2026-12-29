@@ -23,7 +23,10 @@ Formerly [`xreal-sense`](https://github.com/ruttydm/holos), **Holos** brings mul
   - **Works on a bare laptop with zero glasses connected** — control Hyprland workspaces, volume, brightness, and media right above your keyboard, OR manipulate 3D **Holofacts** and [`parts`](https://github.com/ruttydm/parts) CAD models in Stark Lab spatial mode.
   - **Pure-Rust offline MediaPipe inference:** captures native V4L2 `NV12` (Apple Silicon `apple-isp`) or `YUYV` (ThinkPad/USB UVC) frames and runs Apache-2.0 ONNX Palm Detection + 21-joint Hand Landmark models locally via `tract-onnx` — zero cloud, zero Python, zero C++ OpenCV runtime.
   - **Privacy-first by default:** camera is **OFF by default** (`hands.enabled = false`), auto-throttles to `5 fps` when no hand is visible, and enforces a **Keyboard Guard** bottom exclusion zone + hysteresis pinch clutch so typing never causes false triggers.
-- **One Shared Spatial + Hand Bus (`$XDG_RUNTIME_DIR/holos.sock`, v2):**
+- **Standalone & AR Acoustic Triggers (`holos acoustic`):**
+  - **Sub-40 ms non-language mouth-sound commands** (double tongue click → Omarchy workspace switch, lip pop → media play/pause, single click → instant 3D/gaze select, soft hiss → continuous clutch) working bare-laptop or alongside AR glasses + hands.
+  - **Pure-Rust offline DSP + personal calibration:** 16 kHz mono 10 ms PipeWire capture, radix-2 FFT + gain-invariant MFCCs + adaptive noise floor + keyboard typing & speech guards + local `holos acoustic train <sound>` profile (zero raw audio stored, mic **OFF by default**).
+- **One Shared Spatial + Hand + Acoustic Bus (`$XDG_RUNTIME_DIR/holos.sock`, v2):**
   - Streams 6-DOF Madgwick head pose (`quat`, `euler_deg`, `relative_deg`, ZUPT gyro bias) **and** 21-joint One-Euro-filtered `hands` + 12-gesture telemetry over one NDJSON Unix socket, preventing `/dev/video0` conflicts across desktop shortcuts, Holofacts, and `parts`.
   - Preserves a compatibility symlink `$XDG_RUNTIME_DIR/xreal-sense.sock -> holos.sock` and `xreal-sense` / `xreal-panel` / `xreal-parallax` / `xreal` command aliases so existing scripts and keybindings keep working seamlessly.
 - **Integrated Desktop Experience:**
@@ -93,6 +96,15 @@ holos hands toggle                      # Toggle camera hand tracking (bind to a
 holos hands mode desktop                # desktop | spatial | passthrough
 holos hands status --human              # Live camera FPS, tracked hands & active gesture
 
+# Standalone & AR Acoustic Triggers (works bare-laptop or with glasses!)
+holos acoustic devices                  # List PipeWire / PulseAudio microphones
+holos acoustic test                     # Live terminal VU meter, noise floor & trigger test
+holos acoustic train click              # Personalize sound signatures (~15 s, zero raw audio kept)
+holos acoustic train keyboard           # Record negative/reject samples for your exact keyboard
+holos acoustic toggle --osd             # Toggle mic listening on/off (ideal for a hotkey!)
+holos acoustic mode desktop             # desktop | spatial | passthrough
+holos acoustic status --human           # Live mic state, adaptive noise floor & last trigger
+
 # Safe Hardware Controls (auto-routed to XREAL X1 TCP 52999 or USB HID brand driver)
 holos glasses status --human
 holos glasses set brightness 7          # 0..9
@@ -159,6 +171,7 @@ Newline-delimited JSON, bidirectional, fully backwards-compatible with v1 client
 ## Documentation
 
 - [`config/example.toml`](config/example.toml) — complete documented configuration reference
+- [`docs/ACOUSTIC_TRIGGERS.md`](docs/ACOUSTIC_TRIGGERS.md) — Holos Acoustic Triggers DSP, calibration & Stark Lab combos
 - [`holofacts/README.md`](holofacts/README.md) — Holofacts 3D/2.5D stereoscopic viewer & bare-hand controls
 - [`docs/VISION.md`](docs/VISION.md) — spatial computing & Stark Lab roadmap
 - [`docs/RESEARCH_AND_IDEAS.md`](docs/RESEARCH_AND_IDEAS.md) — protocol reverse engineering & sensor synergies

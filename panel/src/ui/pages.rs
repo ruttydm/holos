@@ -7,7 +7,7 @@ use super::parts::{
     CONTROL, Range, Tone, button, card, choice, fact, folded, icon_button, notice, section, slider, toggle, told,
 };
 use super::{icons, scenery};
-use crate::model::{Mode, Pose, Profile, Sensitivity, Style, color_name, is_on};
+use crate::model::{Mode, Pose, Profile, Sensitivity, Style, color_name, human_sound_name, is_on};
 use crate::state::State;
 use crate::theme::{BODY, GLIDE, LABEL, Look, NOTE, STRONG, digits};
 
@@ -348,6 +348,209 @@ fn gestures(s: &State) -> El {
         Some(_) => "Gestures in Desktop mode",
     };
     section(l, "gestures", title, rows)
+}
+
+/// Non-language mouth-sound triggers, with or without glasses.
+pub fn acoustic(s: &State) -> Vec<El> {
+    let l = &s.look;
+    let live = s.acoustic();
+    let on = s.mic_on() == Some(true) && s.live.is_some();
+    let mode = s.acoustic_mode();
+    let known = s.flag("acoustic.enabled").is_some() || live.is_some();
+
+    let mut page = Vec::new();
+    if s.live.is_none() {
+        page.push(daemon_missing(l));
+    } else if s.config.is_some() && !known {
+        let title = "The daemon that runs doesn't know about acoustic triggers yet";
+        let note = "Start the new one with: systemctl --user restart holosd";
+        page.push(notice(l, "old-daemon", &icons::WARNING, title, note, None));
+    }
+    if let Some(why) = live.filter(|_| on).and_then(|a| a.error.as_deref()) {
+        page.push(notice(l, "error", &icons::WARNING, "Acoustic triggers aren't listening", why, None));
+    }
+    page.push(scenery::acoustic_view(l, s.live.is_some(), on, live));
+
+    let modes = Mode::ALL.map(|m| (m, m.name()));
+    let mode_note = match mode {
+        Some(Mode::Desktop) => {
+            "Hands-free companion shortcuts beside mouse & keyboard: double click switches workspaces, lip pop pauses media."
+        }
+        Some(Mode::Spatial) => {
+            "Clicks and hiss clutch stream straight over holos.sock for 3D apps. Desktop bindings stay off."
+        }
+        Some(Mode::Passthrough) => "Triggers and holds go out over holos.sock only. Nothing on the desktop reacts.",
+        None => "",
+    };
+    let promise = "Off until you turn it on. Turning it off releases the microphone at once. Audio is analyzed locally \
+                   and never kept or sent anywhere.";
+    let test_btn = button(l, "test-meter", "Live test", None, Tone::Plain, true, |s, _| {
+        s.launch_acoustic_test();
+    });
+    let cal_btn = button(l, "calibrate-sound", "Calibrate", None, Tone::Plain, true, |s, _| {
+        s.launch_acoustic_calibrate();
+    });
+    page.push(section(
+        l,
+        "microphone",
+        "Microphone",
+        [
+            toggle(l, "listening", "Acoustic triggers", promise, s.mic_on(), true, State::set_mic),
+            choice(
+                l,
+                "mode",
+                "Sounds are for",
+                mode_note,
+                &modes,
+                mode.as_ref(),
+                known,
+                |s, m| s.set_acoustic_mode(*m),
+            ),
+            told(l, "source", "Microphone in use", &acoustic_source(s, on), Some(test_btn)),
+            told(l, "profile", "Personal sound profile", &acoustic_profile_note(live), Some(cal_btn)),
+        ],
+    ));
+
+    page.push(acoustic_triggers_list(s));
+
+    let snr = s.number("acoustic.vad_snr_db").map(|v| v as f32);
+    let snr_range = Range {
+        value: snr,
+        min: 6.0,
+        max: 24.0,
+        step: 0.5,
+        shown: snr.map(|v| format!("+{v:.1} dB")).unwrap_or_default(),
+        enabled: known,
+    };
+    page.push(section(
+        l,
+        "guards",
+        "Guards & sensitivity",
+        [
+            slider(l, "vad-snr", "Trigger threshold", snr_range, |s, v, done| s.set_vad_snr(v, done)),
+            toggle(
+                l,
+                "typing-guard",
+                "Keyboard typing guard",
+                "Suppresses rhythmic keystroke bursts and laptop-chassis thuds while typing",
+                s.flag("acoustic.typing_guard"),
+                known,
+                |s, v| s.set_flag("acoustic.typing_guard", v),
+            ),
+            toggle(
+                l,
+                "speech-guard",
+                "Speech & cough rejection",
+                "Ignores sustained speech syllables and trailing spoken plosives",
+                s.flag("acoustic.speech_guard"),
+                known,
+                |s, v| s.set_flag("acoustic.speech_guard", v),
+            ),
+            toggle(
+                l,
+                "builtin-detectors",
+                "Built-in sound detectors",
+                "Zero-shot click, pop, hiss and whistle detectors for sounds you haven't calibrated",
+                s.flag("acoustic.builtin_detectors"),
+                known,
+                |s, v| s.set_flag("acoustic.builtin_detectors", v),
+            ),
+        ],
+    ));
+    page
+}
+
+fn acoustic_source(s: &State, on: bool) -> String {
+    let saved = s.config.as_ref().and_then(|c| c.text("acoustic.device")).unwrap_or("auto");
+    let wanted = if saved == "auto" { "system default mic (auto)" } else { saved };
+    match s.acoustic().filter(|_| on).map(|a| a.source.as_str()) {
+        None | Some("" | "none") => format!("None now. When it is on: {wanted}"),
+        Some("external") => "External test injection".into(),
+        Some(dev) => dev.into(),
+    }
+}
+
+fn acoustic_profile_note(live: Option<&crate::model::Acoustic>) -> String {
+    match live.map(|a| &a.profile_sounds) {
+        Some(sounds) if !sounds.is_empty() => {
+            let names: Vec<String> = sounds.iter().map(|n| human_sound_name(n)).collect();
+            format!("Calibrated: {} · Add more via `holos acoustic train <name>`", names.join(", "))
+        }
+        _ => "Using built-in detectors · Personalize with `holos acoustic train click`".into(),
+    }
+}
+
+fn acoustic_triggers_list(s: &State) -> El {
+    let l = &s.look;
+    let known = s.config.is_some();
+    let words = |key: &str| s.config.as_ref().and_then(|c| c.words(&format!("acoustic.desktop_bindings.{key}")));
+
+    let dbl_choices = owned(&[
+        ("next", "Next"),
+        ("former", "Former"),
+        ("prev", "Previous"),
+        ("off", "Off"),
+    ]);
+    let dbl_cur = words("double_click").and_then(|w| match w.as_slice() {
+        [] => Some("off".to_owned()),
+        ["hyprctl", "dispatch", "workspace", "m+1"] => Some("next".to_owned()),
+        ["hyprctl", "dispatch", "workspace", "previous_per_monitor"] => Some("former".to_owned()),
+        ["hyprctl", "dispatch", "workspace", "m-1"] => Some("prev".to_owned()),
+        _ => None,
+    });
+
+    let pop_choices = owned(&[
+        ("pause", "Pause"),
+        ("play_pause", "Play / Pause"),
+        ("scratchpad", "Scratchpad"),
+        ("off", "Off"),
+    ]);
+    let pop_cur = words("pop").and_then(|w| match w.as_slice() {
+        [] => Some("off".to_owned()),
+        ["omarchy-shell", "-q", "media", "pause"] => Some("pause".to_owned()),
+        ["omarchy-shell", "-q", "media", "playPause"] => Some("play_pause".to_owned()),
+        ["hyprctl", "dispatch", "togglespecialworkspace", "scratchpad"] => Some("scratchpad".to_owned()),
+        _ => None,
+    });
+
+    let mut rows = vec![
+        choice(
+            l,
+            "double-click-action",
+            "Double tongue click",
+            "Workspace switch on this monitor. Former flips cleanly back and forth between two workspaces.",
+            &dbl_choices,
+            dbl_cur.as_ref(),
+            known,
+            |s, v| s.set_text("acoustic.preset.double_click", v),
+        ),
+        choice(
+            l,
+            "pop-action",
+            "Lip pop",
+            "Pause-only avoids accidentally starting loud audio during a conversation.",
+            &pop_choices,
+            pop_cur.as_ref(),
+            known,
+            |s, v| s.set_text("acoustic.preset.pop", v),
+        ),
+    ];
+
+    let single = match words("click") {
+        None => "–".to_owned(),
+        Some(w) if w.is_empty() => "Unbound (mouse & keyboard stay primary)".into(),
+        Some(w) => w.join(" "),
+    };
+    rows.push(fact(l, "Single Tongue Click", single));
+
+    if let Some(hiss) = words("hiss_start").filter(|w| !w.is_empty()) {
+        rows.push(fact(l, "Soft Hiss Hold", hiss.join(" ")));
+    }
+    let title = match s.acoustic_mode() {
+        Some(Mode::Desktop) | None => "Triggers",
+        Some(_) => "Triggers in Desktop mode",
+    };
+    section(l, "triggers", title, rows)
 }
 
 pub fn desktop(s: &State) -> Vec<El> {
