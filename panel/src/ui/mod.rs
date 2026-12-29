@@ -130,20 +130,61 @@ fn status(s: &State) -> (&'static str, Color) {
     }
 }
 
+fn brand_mark(s: &State, box_size: f32) -> El {
+    let l = &s.look;
+    let glyph = box_size - 4.0;
+    let plate = l.page.mix(l.accent, if l.dark { 0.08 } else { 0.06 });
+    let ring = l.accent.alpha(if l.dark { 0.28 } else { 0.22 });
+    el().key("logo")
+        .a11y_hidden()
+        .size(box_size, box_size)
+        .radius(box_size * 0.24)
+        .fill(plate)
+        .border(1.0, ring)
+        .child(
+            el().key("rails")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .center()
+                .child(icon(&icons::HOLOS_RAILS, glyph).color(l.ink)),
+        )
+        .child(
+            el().key("plane")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .center()
+                .child(icon(&icons::HOLOS_PLANE, glyph).color(l.accent)),
+        )
+}
+
 fn identity(s: &State, narrow: bool) -> El {
     let l = &s.look;
     let (words, light) = status(s);
     let dot = el().key("light").size(7.0, 7.0).radius(3.5).fill(light);
     if narrow {
-        return el().key("identity").role("status").label(words).help(words).h(22.0).center().child(dot);
+        return col()
+            .key("identity")
+            .role("status")
+            .label(format!("{}: {words}", product(s)))
+            .help(words)
+            .items_center()
+            .gap(6.0)
+            .child(brand_mark(s, 26.0))
+            .child(dot);
     }
     col()
         .key("identity")
         .role("status")
         .label(format!("{}: {words}", product(s)))
         .px(9.0)
-        .gap(2.0)
-        .child(text(product(s)).key("product").font(TITLE).color(l.ink).truncate().a11y_hidden())
+        .gap(5.0)
+        .child(
+            row()
+                .key("brand")
+                .gap(8.0)
+                .items_center()
+                .a11y_hidden()
+                .child(brand_mark(s, 24.0))
+                .child(text(product(s)).key("product").font(TITLE).color(l.ink).truncate()),
+        )
         .child(
             row()
                 .key("status")

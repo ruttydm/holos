@@ -33,3 +33,17 @@ icons! {
     CHECK "check" r#"<path d="M3.2 8.4L6.4 11.6L12.8 4.8"/>"#;
     WARNING "warning" r#"<path d="M8 2.4L14.4 13.2H1.6Z"/><path d="M8 6.6V9.4M8 11.3V11.4"/>"#;
 }
+
+/// Holos "Aperture H" brand mark — strictly symmetrical across both X=32 and Y=32 axes.
+/// Split into rails (`l.ink`) and floating optical plane (`l.accent`) so it adapts to any theme.
+pub static HOLOS_RAILS: Icon = Icon {
+    name: "holos-mark-rails",
+    view: 64.0,
+    body: r#"<rect x="13" y="14" width="9" height="36" rx="3" fill="currentColor"/><rect x="42" y="14" width="9" height="36" rx="3" fill="currentColor"/>"#,
+};
+
+pub static HOLOS_PLANE: Icon = Icon {
+    name: "holos-mark-plane",
+    view: 64.0,
+    body: r#"<polygon points="20,32 32,23 44,32 32,41" fill="currentColor" fill-opacity="0.24" stroke="currentColor" stroke-width="2.8" stroke-linejoin="round"/><circle cx="32" cy="32" r="2.9" fill="currentColor"/>"#,
+};
