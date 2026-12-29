@@ -73,7 +73,7 @@ fn sidebar(s: &State, narrow: bool) -> El {
         .pb(8.0)
         .gap(12.0);
     bar = bar.child(identity(s, narrow)).child(tabs(s, narrow)).child(el().key("space").grow(1.0));
-    let reach = s.live.as_ref().is_some_and(|v| v.connected) || s.in_reach();
+    let reach = !s.in_maintenance() && (s.live.as_ref().is_some_and(|v| v.connected) || s.in_reach());
     let recenter = |s: &mut State, _: &mut rune::Tx| s.recenter();
     let refresh = |s: &mut State, _: &mut rune::Tx| s.refresh();
     bar.child(if narrow {
@@ -113,6 +113,7 @@ fn sidebar(s: &State, narrow: bool) -> El {
 fn status(s: &State) -> (&'static str, Color) {
     let l = &s.look;
     match &s.live {
+        _ if s.in_maintenance() => ("Maintenance", l.warn),
         _ if s.replugging > 0 => ("Switching", l.warn),
         None => ("Daemon not running", l.bad),
         Some(live) if live.connected || s.plugged_in() => match live.worn.state.as_str() {
@@ -121,9 +122,11 @@ fn status(s: &State) -> (&'static str, Color) {
             _ => ("Connected", l.good),
         },
         // Without glasses it is about the hands.
-        _ if s.camera_on() == Some(true) => match s.hands().is_some_and(|h| h.error.is_some()) {
-            true => ("Hands not working", l.warn),
-            false => ("Hands active", l.good),
+        _ if s.camera_on() == Some(true) => match s.hands() {
+            Some(h) if h.error.is_some() => ("Hands not working", l.warn),
+            Some(h) if h.sleeping => ("Hands idle", l.muted),
+            Some(h) if h.active => ("Hands active", l.good),
+            _ => ("Hands starting", l.muted),
         },
         Some(live) if live.hands.is_some() => ("Standalone", l.muted),
         Some(_) => ("Not connected", l.muted),

@@ -332,6 +332,218 @@ pub struct Live {
     pub pose: Option<Pose>,
     /// Left out by daemons from before hand tracking.
     pub hands: Option<Hands>,
+    /// Present while firmware maintenance mode is active.
+    pub maintenance: Option<MaintenanceInfo>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct MaintenanceInfo {
+    pub active: bool,
+    pub kind: String,
+    pub phase: String,
+    pub session_id: Option<String>,
+    pub hardware_access_blocked: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct FirmwareVersions {
+    pub sw_version: Option<String>,
+    pub system_version: Option<String>,
+    pub dsp_version: Option<String>,
+}
+
+impl FirmwareVersions {
+    pub fn short_sw(&self) -> Option<String> {
+        let s = self.sw_version.as_deref()?.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let parts: Vec<&str> = s.split('.').collect();
+        if parts.len() >= 3 && parts[0..3].iter().all(|p| p.chars().all(|c| c.is_ascii_digit())) {
+            Some(format!("{}.{}.{}", parts[0], parts[1], parts[2]))
+        } else {
+            Some(s.to_owned())
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct FirmwareSupportSpec {
+    pub model: String,
+    pub expected_hw_version: String,
+    pub vendor_id: String,
+    pub runtime_pid: String,
+    pub bootloader_pid: String,
+    pub updater_url: String,
+    pub recovery_url: String,
+    pub support_url: String,
+}
+
+/// Explicitly defaults to `Unsupported` — missing fields never unlock guided firmware flows.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FirmwareSupport {
+    #[default]
+    Unsupported,
+    VendorInstructions {
+        provider: String,
+        label: String,
+        url: String,
+        summary: String,
+    },
+    GuidedWebHid {
+        provider: String,
+        spec: FirmwareSupportSpec,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct FirmwareSession {
+    pub session_id: String,
+    pub phase: String,
+    pub hardware_access_blocked: bool,
+    pub model: String,
+    pub hw_version: Option<String>,
+    pub updater_url: String,
+    pub recovery_url: String,
+    pub recovery_mode: bool,
+    pub baseline_versions: FirmwareVersions,
+    pub expected_versions: Option<FirmwareVersions>,
+}
+
+/// `holos firmware status --json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct FirmwareStatus {
+    pub connected: bool,
+    pub bootloader_detected: bool,
+    pub device_count: usize,
+    pub product_name: Option<String>,
+    pub vendor_id: Option<String>,
+    pub product_id: Option<String>,
+    pub hw_version: Option<String>,
+    pub installed: FirmwareVersions,
+    pub support: FirmwareSupport,
+    pub maintenance: Option<MaintenanceInfo>,
+    pub session: Option<FirmwareSession>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ComponentDiff {
+    pub component: String,
+    pub label: String,
+    pub installed: Option<String>,
+    pub target: Option<String>,
+    pub status: String,
+    pub required: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ChangelogEntry {
+    pub title: String,
+    pub features: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct RecoveryInfo {
+    pub url: String,
+    pub version_label: String,
+    pub wipes_user_data: bool,
+    pub restores_installed_version: bool,
+    pub notice: String,
+}
+
+/// `holos firmware check --json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct FirmwareCheck {
+    pub provider: String,
+    pub eligible: bool,
+    pub update_available: bool,
+    pub installed: FirmwareVersions,
+    pub target: FirmwareVersions,
+    pub installed_label: Option<String>,
+    pub target_label: Option<String>,
+    pub change_date: Option<String>,
+    pub components: Vec<ComponentDiff>,
+    pub changelog: Vec<ChangelogEntry>,
+    pub recovery: Option<RecoveryInfo>,
+    pub official_url: String,
+    pub recovery_url: Option<String>,
+    pub support_url: String,
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct SafetyCheck {
+    pub id: String,
+    pub title: String,
+    pub severity: String,
+    pub result: String,
+    pub message: String,
+    pub remediation: Option<String>,
+    pub action: Option<String>,
+}
+
+/// `holos firmware preflight --json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct FirmwarePreflight {
+    pub phase: String,
+    pub eligible: bool,
+    pub ready: bool,
+    pub provider: String,
+    pub host_advisory: Option<String>,
+    pub browser_binary: Option<String>,
+    pub internal_monitor: Option<String>,
+    pub checks: Vec<SafetyCheck>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ImuVerifyMetrics {
+    pub imu_reports: u64,
+    pub mag_reports: u64,
+    pub dropped_bytes: u64,
+    pub non_finite_reports: u64,
+    pub measured_hz: f64,
+    pub timestamps_monotonic: bool,
+}
+
+/// `holos firmware verify --json`.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct FirmwareVerify {
+    pub session_id: Option<String>,
+    pub outcome: String,
+    pub summary: String,
+    pub installed: FirmwareVersions,
+    pub expected: Option<FirmwareVersions>,
+    pub imu: Option<ImuVerifyMetrics>,
+    pub audio_sink_found: bool,
+    pub checks: Vec<SafetyCheck>,
+    pub recovery_url: String,
+    pub support_url: String,
+}
+
+/// `holos firmware open --json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct FirmwareOpenReport {
+    pub session_id: String,
+    pub url: String,
+    pub browser: String,
+    pub target_monitor: Option<String>,
+    pub monitor_verified: bool,
+    pub message: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -419,6 +631,8 @@ impl From<BTreeMap<String, Value>> for DeviceCapabilities {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Hands {
+    /// Negotiated camera width / height. Older daemons omit it.
+    pub aspect_ratio: f32,
     pub enabled: bool,
     pub active: bool,
     pub mode: String,

@@ -4,6 +4,7 @@ pub mod control;
 pub mod daemon;
 pub mod discovery;
 pub mod drivers;
+pub mod firmware;
 pub mod fusion;
 pub mod hands;
 pub mod ipc;

@@ -32,7 +32,16 @@ impl OneEuroFilter {
     }
 
     pub fn filter(&mut self, x: f32, dt: f32) -> f32 {
-        let dt = dt.clamp(1e-4, 0.25);
+        if !x.is_finite() {
+            return self.x_prev.unwrap_or(0.0);
+        }
+        if !dt.is_finite() || dt <= 0.0 {
+            return self.x_prev.unwrap_or(x);
+        }
+        if dt > 0.45 {
+            self.reset();
+        }
+        let dt = dt.clamp(1e-4, 0.45);
         let Some(prev) = self.x_prev else {
             self.x_prev = Some(x);
             self.dx_prev = 0.0;
@@ -42,6 +51,9 @@ impl OneEuroFilter {
         let dx = (x - prev) / dt;
         let a_d = smoothing_factor(dt, self.d_cutoff);
         let dx_hat = lerp(self.dx_prev, dx, a_d);
+        if !dx_hat.is_finite() {
+            return prev;
+        }
         let cutoff = self.min_cutoff + self.beta * dx_hat.abs();
         let a = smoothing_factor(dt, cutoff);
         let x_hat = lerp(prev, x, a);
@@ -53,7 +65,12 @@ impl OneEuroFilter {
 }
 
 fn smoothing_factor(dt: f32, cutoff_hz: f32) -> f32 {
-    let r = 2.0 * std::f32::consts::PI * cutoff_hz * dt;
+    let hz = if cutoff_hz.is_finite() {
+        cutoff_hz.clamp(0.01, 1000.)
+    } else {
+        1.0
+    };
+    let r = std::f32::consts::TAU * hz * dt;
     r / (r + 1.0)
 }
 
@@ -66,6 +83,8 @@ struct HandSlot {
     id: u32,
     filters: [[OneEuroFilter; 3]; 21],
     prev_palm_center: Option<[f32; 3]>,
+    raw_center: [f32; 3],
+    side: Handedness,
     prev_roll_deg: Option<f32>,
     last_seen_ms: u64,
 }
@@ -79,6 +98,8 @@ impl HandSlot {
             id,
             filters,
             prev_palm_center: None,
+            raw_center: [0.; 3],
+            side: Handedness::Unknown,
             prev_roll_deg: None,
             last_seen_ms: 0,
         }
@@ -122,51 +143,91 @@ impl HandSmoother {
 
     /// Filter a batch of raw detected hands into smoothed `TrackedHand` snapshots.
     pub fn process(&mut self, raw_hands: &[RawHand], ts_ms: u64) -> Vec<TrackedHand> {
-        // Expire stale slots unseen for > 450 ms.
-        self.slots
-            .retain(|s| ts_ms.saturating_sub(s.last_seen_ms) <= 450);
+        self.process_scaled(raw_hands, ts_ms, 1.)
+    }
 
-        let mut used_slots = vec![false; self.slots.len()];
-        let mut out = Vec::with_capacity(raw_hands.len());
+    /// Keep the public landmarks normalized, but measure geometry in units of
+    /// image width, including Y (height / width) and MediaPipe Z.
+    pub fn process_scaled(
+        &mut self,
+        raw_hands: &[RawHand],
+        ts_ms: u64,
+        y_scale: f32,
+    ) -> Vec<TrackedHand> {
+        self.slots.retain(|s| {
+            ts_ms
+                .checked_sub(s.last_seen_ms)
+                .is_some_and(|dt| dt <= 450)
+        });
+        let raw: Vec<_> = raw_hands
+            .iter()
+            .filter(|h| {
+                h.confidence.is_finite()
+                    && h.landmarks
+                        .iter()
+                        .flatten()
+                        .all(|v| v.is_finite() && v.abs() < 1e4)
+            })
+            .take(2)
+            .map(|h| (h, palm_center_of(&h.landmarks)))
+            .collect();
+        let mut out = Vec::with_capacity(raw.len());
 
-        for raw in raw_hands.iter().take(2) {
-            let raw_center = palm_center_of(&raw.landmarks);
-
-            // Match nearest existing slot within 0.35 normalized distance.
-            let mut best_idx = None;
-            let mut best_dist = 0.35f32;
-            for (idx, slot) in self.slots.iter().enumerate() {
-                if used_slots[idx] {
+        // Joint assignment avoids the first (higher scoring) detection stealing
+        // the only plausible slot of the second. Use raw centers to avoid filter lag.
+        let n = self.slots.len();
+        let cost = |i: usize, j: usize| {
+            let Some((hand, center)) = raw.get(i) else {
+                return if j == n { 0. } else { f32::INFINITY };
+            };
+            let Some(slot) = self.slots.get(j) else {
+                return 1.0;
+            };
+            let distance = dist2d(slot.raw_center, *center);
+            if distance > 0.35 {
+                return f32::INFINITY;
+            }
+            let conflict = slot.side != Handedness::Unknown
+                && hand.handedness != Handedness::Unknown
+                && slot.side != hand.handedness;
+            distance + if conflict { 0.18 } else { 0. }
+        };
+        let mut assignment = [n, n];
+        let mut best = f32::INFINITY;
+        for a in 0..=n {
+            for b in 0..=n {
+                if a == b && a != n {
                     continue;
                 }
-                if let Some(prev) = slot.prev_palm_center {
-                    let d = dist2d(prev, raw_center);
-                    if d < best_dist {
-                        best_dist = d;
-                        best_idx = Some(idx);
-                    }
+                let score = cost(0, a) + cost(1, b);
+                if score < best {
+                    assignment = [a, b];
+                    best = score;
                 }
             }
-
-            let slot_idx = match best_idx {
-                Some(i) => {
-                    used_slots[i] = true;
-                    i
-                }
+        }
+        for ((raw, raw_center), idx) in raw.into_iter().zip(assignment) {
+            let slot_idx = match (idx < n).then_some(idx) {
+                Some(i) => i,
                 None => {
                     let id = self.next_id;
                     self.next_id = self.next_id.wrapping_add(1).max(1);
-                    self.slots.push(HandSlot::new(id, self.min_cutoff, self.beta));
-                    used_slots.push(true);
+                    self.slots
+                        .push(HandSlot::new(id, self.min_cutoff, self.beta));
+
                     self.slots.len() - 1
                 }
             };
 
             let slot = &mut self.slots[slot_idx];
-            let dt = if slot.last_seen_ms == 0 {
+            slot.raw_center = raw_center;
+            if raw.handedness != Handedness::Unknown {
+                slot.side = raw.handedness;
+            }
+            let dt = if slot.prev_palm_center.is_none() {
                 1.0 / 30.0
             } else {
-                (ts_ms.saturating_sub(slot.last_seen_ms) as f32 / 1000.0).clamp(0.004, 0.2)
+                ts_ms.saturating_sub(slot.last_seen_ms) as f32 / 1000.0
             };
             slot.last_seen_ms = ts_ms;
 
@@ -178,11 +239,12 @@ impl HandSmoother {
             }
 
             let palm_center = palm_center_of(&landmarks);
-            let palm_width = dist2d(landmarks[0], landmarks[9]).max(0.02);
-            let palm_normal = palm_normal_of(&landmarks);
+            let metric = landmarks.map(|[x, y, z]| [x, y * y_scale, z]);
+            let palm_width = dist2d(metric[0], metric[9]).max(0.02);
+            let palm_normal = palm_normal_of(&metric);
 
             // Wrist roll from index MCP (#5) to pinky MCP (#17)
-            let raw_roll = (landmarks[5][1] - landmarks[17][1])
+            let raw_roll = (metric[5][1] - metric[17][1])
                 .atan2(landmarks[5][0] - landmarks[17][0])
                 .to_degrees();
             let wrist_roll_deg = match slot.prev_roll_deg {
@@ -193,22 +255,22 @@ impl HandSmoother {
 
             // Palm-normalized velocity (palm widths / sec)
             let velocity = match slot.prev_palm_center {
-                Some(prev) => [
+                Some(prev) if dt > 0.0 => [
                     (palm_center[0] - prev[0]) / (palm_width * dt),
-                    (palm_center[1] - prev[1]) / (palm_width * dt),
+                    (palm_center[1] - prev[1]) * y_scale / (palm_width * dt),
                     (palm_center[2] - prev[2]) / (palm_width * dt),
                 ],
-                None => [0.0, 0.0, 0.0],
+                _ => [0.0, 0.0, 0.0],
             };
             slot.prev_palm_center = Some(palm_center);
 
-            let pinch_ratio = dist2d(landmarks[4], landmarks[8]) / palm_width;
-            let open_palm = is_open_palm(&landmarks, palm_width);
-            let pointing = is_pointing(&landmarks, palm_width);
+            let pinch_ratio = dist2d(metric[4], metric[8]) / palm_width;
+            let open_palm = is_open_palm(&metric, palm_width);
+            let pointing = is_pointing(&metric, palm_width);
 
             out.push(TrackedHand {
                 id: slot.id,
-                handedness: raw.handedness,
+                handedness: slot.side,
                 confidence: raw.confidence,
                 landmarks,
                 palm_center,
@@ -223,6 +285,14 @@ impl HandSmoother {
             });
         }
 
+        // Keep room for a temporarily occluded hand without accumulating stale slots.
+        self.slots.sort_by_key(|s| {
+            (
+                !out.iter().any(|h| h.id == s.id),
+                std::cmp::Reverse(s.last_seen_ms),
+            )
+        });
+        self.slots.truncate(2);
         // Deterministic ordering: Left hand first, then Right, then ID.
         out.sort_by_key(|h| {
             let side = match h.handedness {
@@ -306,14 +376,8 @@ pub fn is_pointing(lm: &[[f32; 3]; 21], palm_w: f32) -> bool {
     idx && mid && ring && pinky
 }
 
-fn wrap_deg(mut d: f32) -> f32 {
-    while d > 180.0 {
-        d -= 360.0;
-    }
-    while d < -180.0 {
-        d += 360.0;
-    }
-    d
+pub(super) fn wrap_deg(d: f32) -> f32 {
+    (d + 180.).rem_euclid(360.) - 180.
 }
 
 #[cfg(test)]
@@ -372,5 +436,55 @@ mod tests {
         }
         assert!(is_pointing(&point, pw));
         assert!(!is_open_palm(&point, pw));
+    }
+
+    #[test]
+    fn stable_across_confidence_reorder_and_brief_occlusion() {
+        let mut smoother = HandSmoother::new(1.2, 0.04);
+        let raw = |x, handedness| RawHand {
+            handedness,
+            confidence: 0.9,
+            landmarks: synthetic_open_hand(x, 0.5, 0.1),
+        };
+        let left = |x| raw(x, Handedness::Left);
+        let right = |x| raw(x, Handedness::Right);
+        let a = smoother.process(&[left(0.3), right(0.6)], 0);
+        smoother.process(&[], 40);
+        let b = smoother.process(&[right(0.44), left(0.31)], 80);
+        assert_eq!([a[0].id, a[1].id], [b[0].id, b[1].id]);
+        let c = smoother.process(&[right(0.32), left(0.45)], 120);
+        assert_eq!([a[0].id, a[1].id], [c[0].id, c[1].id]);
+        assert_ne!(smoother.process(&[right(0.32)], 600)[0].id, c[1].id);
+    }
+
+    #[test]
+    fn aspect_invariant_geometry_and_zero_time_velocity() {
+        let mut raw = RawHand {
+            handedness: Handedness::Right,
+            confidence: 0.9,
+            landmarks: synthetic_open_hand(0.4, 0.4, 0.1),
+        };
+        let mut s = HandSmoother::new(1.2, 0.04);
+        let a = s.process(&[raw.clone()], 0).remove(0);
+        for pt in &mut raw.landmarks {
+            pt[1] *= 16. / 9.;
+        }
+        s.reset();
+        let b = s.process_scaled(&[raw.clone()], 0, 9. / 16.).remove(0);
+        assert!(b.open_palm && (a.pinch_ratio - b.pinch_ratio).abs() < 1e-5);
+        assert!((a.palm_width - b.palm_width).abs() < 1e-5);
+        raw.landmarks[0][1] += 0.01;
+        assert_eq!(s.process_scaled(&[raw], 0, 9. / 16.)[0].velocity, [0.; 3]);
+    }
+
+    #[test]
+    fn invalid_samples_do_not_poison_filter() {
+        let mut f = OneEuroFilter::new(f32::NAN, 0.1, 1.);
+        assert_eq!(f.filter(0.4, 0.03), 0.4);
+        for (x, dt) in [(0.8, 0.), (f32::NAN, 0.1), (0.5, f32::NAN)] {
+            assert_eq!(f.filter(x, dt), 0.4);
+        }
+        assert_eq!(f.filter(0.9, 100.), 0.9);
+        assert!(f.filter(0.6, 0.04).is_finite());
     }
 }

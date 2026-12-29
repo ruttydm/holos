@@ -12,6 +12,7 @@
   "worn.on": "Worn",
   "worn.off": "Not worn",
   "hands.pillOn": "Hands ON",
+  "hands.failed": "Tracking unavailable",
   "hands.pillSleep": "Hands Idle",
   "panel.open": "Open Holos Control Panel",
   "panel.button": "Holos Control Panel…",

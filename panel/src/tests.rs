@@ -397,14 +397,16 @@ fn the_view_shows_the_joints_and_the_gesture() {
 fn joints_keep_their_place_in_the_picture() {
     let mut hand = scenes::pinching().hands.remove(0);
     // Twice as wide as high: the 4:3 picture is in the middle.
-    let at = joints(&hand, [600.0, 300.0]).unwrap();
+    let at = joints(&hand, [600.0, 300.0], 0.0).unwrap();
     for (joint, [x, y, _]) in at.iter().zip(&hand.landmarks) {
         assert!((joint[0] - (100.0 + x * 400.0)).abs() < 0.01 && (joint[1] - y * 300.0).abs() < 0.01, "{joint:?}");
     }
     hand.landmarks[8] = [1.7, -0.4, 0.0];
-    assert_eq!(joints(&hand, [600.0, 300.0]).unwrap()[8], [500.0, 0.0], "never outside it");
+    assert_eq!(joints(&hand, [600.0, 300.0], 0.0).unwrap()[8], [500.0, 0.0], "never outside it");
+    let narrow = joints(&hand, [320., 300.], 16. / 9.).unwrap();
+    assert_eq!(narrow[8], [320., 60.]);
     hand.landmarks.pop();
-    assert_eq!(joints(&hand, [600.0, 300.0]), None);
+    assert_eq!(joints(&hand, [600.0, 300.0], 0.0), None);
     // A hand that can't be drawn doesn't take the page with it.
     view_says(&seeing(Hands { hands: vec![hand], ..scenes::camera(json!({})) }), "One hand");
 }
@@ -463,7 +465,7 @@ fn only_pages_that_show_hands_follow_every_move() {
 }
 
 #[test]
-fn missing_models_are_fetched_once_and_the_camera_started_again() {
+fn model_setup_leaves_camera_ownership_with_the_daemon() {
     let mut rt = seeing(scenes::camera(json!({"active": false, "models_ready": false, "error": "no models"})));
     rt.click_by_role("button", "Download Models (~8 MB)");
     let Out::Kept(kept) = &rt.state.out else { unreachable!() };
@@ -479,12 +481,12 @@ fn missing_models_are_fetched_once_and_the_camera_started_again() {
 
     rt.update(|s, tx| assert!(s.models_came(Ok(()), tx)));
     assert_eq!(rt.state.toast.as_ref().unwrap().text, "Hand models installed");
-    assert_eq!(sent(&mut rt), ["holos hands off", "holos hands on --save"]);
+    assert!(sent(&mut rt).is_empty());
 
     // It isn't turned on by a download.
     let mut rt = panel(scenes::unplugged(Tab::Hands));
     rt.update(|s, tx| assert!(s.models_came(Ok(()), tx)));
-    assert_eq!(sent(&mut rt), ["holos hands off"]);
+    assert!(sent(&mut rt).is_empty());
 }
 
 /// The words in the sidebar: what it is about, and how that is.
@@ -499,6 +501,10 @@ fn holos_is_itself_without_glasses() {
     let tab = Tab::Glasses;
     assert_eq!(identity(scenes::unplugged(tab)), "Holos: Standalone");
     assert_eq!(identity(scenes::with_hands(scenes::unplugged(tab), scenes::pointing())), "Holos: Hands active");
+    let sleeping = scenes::camera(json!({"sleeping": true}));
+    assert_eq!(identity(scenes::with_hands(scenes::unplugged(tab), sleeping)), "Holos: Hands idle");
+    let starting = scenes::camera(json!({"active": false}));
+    assert_eq!(identity(scenes::with_hands(scenes::unplugged(tab), starting)), "Holos: Hands starting");
     let broken = scenes::camera(json!({"error": "no camera"}));
     assert_eq!(identity(scenes::with_hands(scenes::unplugged(tab), broken)), "Holos: Hands not working");
     let mut old = scenes::unplugged(tab);
@@ -528,4 +534,99 @@ fn glasses_show_only_what_they_can_do() {
 
     let rt = panel(scenes::worn(Tab::Glasses));
     assert!(shown(&rt, "brightness") && shown(&rt, "power") && shown(&rt, "badge") && !shown(&rt, "less"));
+}
+
+#[test]
+fn firmware_card_checks_updates_and_gates_preparation_on_preflight_and_ack() {
+    // 1. Default worn 1S card triggers explicit read-only update check
+    let mut rt = panel(scenes::worn(Tab::Glasses));
+    rt.click_by_role_in("firmware", "button", "Check updates");
+    assert_eq!(sent(&mut rt), ["holos firmware check --json"]);
+
+    // 2. Update available card opens review and runs preflight
+    let mut rt = panel(scenes::fw_available());
+    rt.click_by_role_in("firmware", "button", "Review update");
+    assert!(rt.state.fw_open);
+    assert_eq!(sent(&mut rt), ["holos firmware preflight --json"]);
+
+    // 3. Blocked preflight disables Prepare update even if risk is acknowledged, and offers inline laptop fix
+    let mut rt = panel(scenes::fw_review_blocked());
+    rt.click_by_role_in("fw-recovery", "switch", "Acknowledge recovery & compatibility risk");
+    let _ = rt.try_click_by_role_in("fw-review-actions", "button", "Prepare update");
+    assert!(sent(&mut rt).is_empty(), "blocked preflight must keep Prepare disabled");
+    rt.click_by_role_in("fw-preflight", "button", "Turn on laptop display");
+    assert_eq!(sent(&mut rt), ["holos-display laptop on"]);
+
+    // 4. Ready preflight still requires risk acknowledgement before Prepare update runs
+    let mut rt = panel(scenes::fw_review_ready());
+    let _ = rt.try_click_by_role_in("fw-review-actions", "button", "Prepare update");
+    assert!(sent(&mut rt).is_empty(), "must require risk acknowledgement first");
+    rt.click_by_role_in("fw-recovery", "switch", "Acknowledge recovery & compatibility risk");
+    rt.click_by_role_in("fw-review-actions", "button", "Prepare update");
+    assert_eq!(sent(&mut rt), ["holos firmware prepare --acknowledge-risk --json"]);
+}
+
+#[test]
+fn firmware_maintenance_locks_sidebar_and_drives_verify_finish_and_recovery() {
+    // Sidebar displays Maintenance and disables Recenter
+    assert_eq!(identity(scenes::fw_maintenance()), "XREAL 1S: Maintenance");
+
+    let mut rt = panel(scenes::fw_maintenance());
+    assert!(!rt.state.in_reach(), "glasses writes must be locked during maintenance");
+    let _ = rt.try_click_by_role_in("actions", "button", "Recenter");
+    assert!(sent(&mut rt).is_empty());
+
+    rt.click_by_role_in("fw-maint-actions", "button", "Update finished — verify");
+    assert_eq!(sent(&mut rt), ["holos firmware verify --session fw-demo-1 --json"]);
+
+    rt.click_by_role_in("fw-maint-actions", "button", "Return to updater");
+    assert_eq!(sent(&mut rt), ["holos firmware open --session fw-demo-1 --json"]);
+
+    // Verified screen offers audio test and Finish maintenance
+    let mut rt = panel(scenes::fw_verified());
+    rt.click_by_role_in("fw-verify-results", "button", "Test audio");
+    assert_eq!(sent(&mut rt), ["holos firmware audio-test --json"]);
+    rt.click_by_role_in("fw-maint-actions", "button", "Finish maintenance");
+    assert_eq!(sent(&mut rt), ["holos firmware finish --session fw-demo-1 --json"]);
+
+    // Recovery screen opens official recovery portal explicitly
+    let mut rt = panel(scenes::fw_recovery_needed());
+    rt.click_by_role_in("fw-maint-actions", "button", "Open official recovery");
+    assert_eq!(sent(&mut rt), ["holos firmware open --session fw-demo-1 --recovery --json"]);
+}
+
+#[test]
+fn viture_shows_vendor_guidance_and_all_firmware_views_fit_narrow_480px_window() {
+    let mut rt = panel(scenes::viture(Tab::Glasses));
+    rt.click_by_role_in("firmware", "button", "VITURE Firmware Updater");
+    assert_eq!(sent(&mut rt), ["xdg-open https://www.viture.com/en-US/firmware/update"]);
+
+    // Narrow 480px layout smoke test across every firmware scene
+    for s in [
+        scenes::fw_available(),
+        scenes::fw_review_blocked(),
+        scenes::fw_review_ready(),
+        scenes::fw_maintenance(),
+        scenes::fw_verified(),
+        scenes::fw_recovery_needed(),
+    ] {
+        let rt = sized(s, (480.0, 900.0));
+        assert!(rt.find("window").is_some());
+    }
+}
+
+#[test]
+fn hands_view_reports_real_device_rate_and_external_source() {
+    let mut hands = scenes::pinching();
+    hands.source = "/dev/video0".into();
+    hands.fps = 24.6;
+    let rt = seeing(hands.clone());
+    let texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(texts.iter().any(|s| s.contains("/dev/video0")));
+    assert!(texts.iter().any(|s| s.contains("24.6 fps")));
+    hands.source = "external".into();
+    hands.enabled = false;
+    let external = seeing(hands);
+    assert_eq!(external.state.camera_on(), Some(false));
+    view_says(&external, "One hand: Pinch Drag");
 }

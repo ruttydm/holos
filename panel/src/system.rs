@@ -20,7 +20,10 @@ use std::time::{Duration, Instant};
 use rune::AppHandle;
 use serde::Deserialize;
 
-use crate::model::{Config, Display, Glasses, Live, Profiles};
+use crate::model::{
+    Config, Display, FirmwareCheck, FirmwareOpenReport, FirmwarePreflight, FirmwareSession,
+    FirmwareStatus, FirmwareVerify, Glasses, Live, Profiles,
+};
 use crate::state::State;
 use crate::theme::Palette;
 
@@ -59,10 +62,12 @@ pub enum Source {
     Display,
     Config,
     Profiles,
+    Firmware,
 }
 
 impl Source {
-    pub const ALL: [Self; 4] = [Self::Glasses, Self::Display, Self::Config, Self::Profiles];
+    pub const ALL: [Self; 5] =
+        [Self::Glasses, Self::Display, Self::Config, Self::Profiles, Self::Firmware];
 
     fn read(self) -> Option<Answer> {
         fn json<T: serde::de::DeserializeOwned>(program: &str, args: &[&str]) -> Option<T> {
@@ -74,6 +79,7 @@ impl Source {
             Self::Display => Answer::Display(json(DISPLAY, &["status"])?),
             Self::Config => Answer::Config(Config(json(HOLOS, &["config", "get", "--json"])?)),
             Self::Profiles => Answer::Profiles(json(HOLOS, &["profile", "list", "--json"])?),
+            Self::Firmware => Answer::Firmware(json(HOLOS, &["firmware", "status", "--json"])?),
         })
     }
 }
@@ -83,6 +89,130 @@ pub enum Answer {
     Display(Display),
     Config(Config),
     Profiles(Profiles),
+    Firmware(FirmwareStatus),
+}
+
+/// Typed firmware CLI job executed off the UI thread with explicit JSON error handling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FirmwareJob {
+    Check,
+    Preflight,
+    Prepare { recovery: bool },
+    Open { session_id: Option<String>, recovery: bool },
+    Verify { session_id: Option<String> },
+    Finish { session_id: Option<String>, force: bool },
+    Cancel { session_id: Option<String>, force: bool },
+    AudioTest,
+}
+
+impl FirmwareJob {
+    pub fn args(&self) -> Vec<String> {
+        let mut out = vec!["firmware".into()];
+        match self {
+            Self::Check => out.extend(["check".into(), "--json".into()]),
+            Self::Preflight => out.extend(["preflight".into(), "--json".into()]),
+            Self::Prepare { recovery } => {
+                out.extend(["prepare".into(), "--acknowledge-risk".into()]);
+                if *recovery {
+                    out.push("--recovery".into());
+                }
+                out.push("--json".into());
+            }
+            Self::Open { session_id, recovery } => {
+                out.push("open".into());
+                if let Some(id) = session_id {
+                    out.extend(["--session".into(), id.clone()]);
+                }
+                if *recovery {
+                    out.push("--recovery".into());
+                }
+                out.push("--json".into());
+            }
+            Self::Verify { session_id } => {
+                out.push("verify".into());
+                if let Some(id) = session_id {
+                    out.extend(["--session".into(), id.clone()]);
+                }
+                out.push("--json".into());
+            }
+            Self::Finish { session_id, force } => {
+                out.push("finish".into());
+                if let Some(id) = session_id {
+                    out.extend(["--session".into(), id.clone()]);
+                }
+                if *force {
+                    out.push("--force".into());
+                }
+                out.push("--json".into());
+            }
+            Self::Cancel { session_id, force } => {
+                out.push("cancel".into());
+                if let Some(id) = session_id {
+                    out.extend(["--session".into(), id.clone()]);
+                }
+                if *force {
+                    out.push("--force".into());
+                }
+                out.push("--json".into());
+            }
+            Self::AudioTest => out.extend(["audio-test".into(), "--json".into()]),
+        }
+        out
+    }
+
+    pub fn busy_label(&self) -> &'static str {
+        match self {
+            Self::Check => "Checking…",
+            Self::Preflight => "Checking host…",
+            Self::Prepare { .. } => "Preparing…",
+            Self::Open { .. } => "Opening updater…",
+            Self::Verify { .. } => "Verifying…",
+            Self::Finish { .. } => "Finishing…",
+            Self::Cancel { .. } => "Canceling…",
+            Self::AudioTest => "Testing audio…",
+        }
+    }
+
+    fn execute(&self) -> Result<FirmwareReply, String> {
+        let args = self.args();
+        let out = output(HOLOS, &args).map_err(|e| format!("Couldn't run {HOLOS}: {e}"))?;
+        if !out.status.success() {
+            let said = String::from_utf8_lossy(&out.stderr);
+            let why = said
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .next_back()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("holos {} failed", args.join(" ")));
+            return Err(why);
+        }
+        let parse_err = |e: serde_json::Error| format!("Invalid firmware response: {e}");
+        Ok(match self {
+            Self::Check => FirmwareReply::Check(serde_json::from_slice(&out.stdout).map_err(parse_err)?),
+            Self::Preflight => FirmwareReply::Preflight(serde_json::from_slice(&out.stdout).map_err(parse_err)?),
+            Self::Prepare { .. } => FirmwareReply::Prepared(serde_json::from_slice(&out.stdout).map_err(parse_err)?),
+            Self::Open { .. } => FirmwareReply::Opened(serde_json::from_slice(&out.stdout).map_err(parse_err)?),
+            Self::Verify { .. } => FirmwareReply::Verified(serde_json::from_slice(&out.stdout).map_err(parse_err)?),
+            Self::Finish { .. } => FirmwareReply::Released { canceled: false },
+            Self::Cancel { .. } => FirmwareReply::Released { canceled: true },
+            Self::AudioTest => {
+                let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(parse_err)?;
+                let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("Played test chime").to_owned();
+                FirmwareReply::AudioTested(msg)
+            }
+        })
+    }
+}
+
+pub enum FirmwareReply {
+    Check(FirmwareCheck),
+    Preflight(FirmwarePreflight),
+    Prepared(FirmwareSession),
+    Opened(FirmwareOpenReport),
+    Verified(FirmwareVerify),
+    Released { canceled: bool },
+    AudioTested(String),
 }
 
 /// One run of `holos` or `holos-display`.
@@ -146,6 +276,14 @@ impl Command {
     fn run(&self) -> Result<(), String> {
         let out = output(self.program, &self.args).map_err(|e| format!("Couldn't run {}: {e}", self.program))?;
         if out.status.success() {
+            if self.args.first().is_some_and(|s| s == "hands")
+                && self.args.iter().any(|s| s == "--save")
+                && serde_json::from_slice::<serde_json::Value>(&out.stdout)
+                    .ok()
+                    .is_some_and(|v| v["daemon_updated"] == false)
+            {
+                return Err("Saved for next start. The running camera did not confirm the change.".into());
+            }
             return Ok(());
         }
         let said = String::from_utf8_lossy(&out.stderr);
@@ -165,8 +303,8 @@ pub const GLIDE: Duration = Duration::from_millis(700);
 /// runs, or once another was asked for, what was read before it would flick a control back.
 #[derive(Default)]
 struct Freshness {
-    asked: [AtomicU64; 4],
-    waiting: [AtomicU32; 4],
+    asked: [AtomicU64; 5],
+    waiting: [AtomicU32; 5],
 }
 
 #[derive(Default)]
@@ -195,10 +333,11 @@ struct Shared {
     handle: AppHandle<State>,
     queue: Mutex<Queue>,
     queued: Condvar,
-    readers: [Sender<()>; 4],
+    readers: [Sender<()>; 5],
     fresh: Freshness,
     hz: AtomicU32,
     socket: Mutex<Option<UnixStream>>,
+    fw_seq: AtomicU64,
 }
 
 /// The way out of the window.
@@ -216,6 +355,7 @@ impl System {
             fresh: Freshness::default(),
             hz: AtomicU32::new(QUIET_HZ),
             socket: Mutex::default(),
+            fw_seq: AtomicU64::new(0),
         }));
         for (source, asked) in Source::ALL.into_iter().zip(receivers) {
             let s = system.clone();
@@ -236,6 +376,23 @@ impl System {
         for source in sources {
             self.0.readers[*source as usize].send(()).ok();
         }
+    }
+
+    /// Execute one typed firmware workflow command asynchronously, discarding stale replies.
+    pub fn run_firmware(&self, job: FirmwareJob) {
+        let seq = self.0.fw_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let system = self.clone();
+        spawn("firmware", move || {
+            let result = job.execute();
+            let current = system.0.fw_seq.load(Ordering::SeqCst) == seq;
+            system.0.handle.update_if(move |state, tx| {
+                if !current {
+                    return false;
+                }
+                state.firmware_replied(result, tx)
+            });
+            system.read(&[Source::Firmware, Source::Display]);
+        });
     }
 
     /// Runs it after what waits already. `false` if it takes the place of the change before it.
@@ -274,7 +431,9 @@ impl System {
         if self.0.hz.swap(hz, Ordering::SeqCst) != hz
             && let Some(socket) = self.0.socket.lock().unwrap().as_mut()
         {
-            subscribe(socket, hz).ok();
+            if subscribe(socket, hz).is_err() {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
         }
     }
 
@@ -343,18 +502,27 @@ impl System {
     }
 
     fn serve_socket(&self) {
+        let mut reported_missing = false;
         loop {
             // One that nobody listens on any more is no reason not to try the other.
             if let Some(socket) = socket_paths().iter().find_map(|path| UnixStream::connect(path).ok()) {
                 self.listen(socket);
                 *self.0.socket.lock().unwrap() = None;
                 self.0.handle.update_if(|state, _| state.hear(None));
+                reported_missing = true;
+            } else if !reported_missing {
+                // Cold start with holosd stopped: flip immediately from optimistic default to missing.
+                self.0.handle.update_if(|state, _| state.hear(None));
+                reported_missing = true;
             }
             thread::sleep(Duration::from_millis(1500));
         }
     }
 
     fn listen(&self, mut socket: UnixStream) {
+        if socket.set_write_timeout(Some(Duration::from_millis(100))).is_err() {
+            return;
+        }
         let Ok(reader) = socket.try_clone() else { return };
         {
             let mut shared = self.0.socket.lock().unwrap();
@@ -363,23 +531,46 @@ impl System {
             }
             *shared = Some(socket);
         }
+        let latest: Arc<Mutex<Option<Live>>> = Arc::new(Mutex::new(None));
         for line in BufReader::new(reader).lines() {
             let Ok(line) = line else { return };
             match serde_json::from_str::<Line>(&line) {
                 Ok(Line::State(live)) => {
-                    let s = self.clone();
-                    self.0.handle.update_if(move |state, _| {
-                        let plugged = state.live.as_ref().is_some_and(|l| l.connected) != live.connected;
-                        if plugged {
-                            s.read(&[Source::Glasses, Source::Display]);
-                        }
-                        state.hear(Some(live))
-                    });
+                    // Coalesce bursts so the Rune UI thread always renders the freshest frame
+                    // with zero queue lag even if a frame takes longer than the socket cadence.
+                    let should_wake = {
+                        let mut slot = latest.lock().unwrap();
+                        let was_empty = slot.is_none();
+                        *slot = Some(live);
+                        was_empty
+                    };
+                    if should_wake {
+                        let s = self.clone();
+                        let slot = latest.clone();
+                        self.0.handle.update_if(move |state, _| {
+                            let Some(live) = slot.lock().unwrap().take() else {
+                                return false;
+                            };
+                            let plugged = state.live.as_ref().is_some_and(|l| l.connected) != live.connected;
+                            if plugged {
+                                s.read(&[Source::Glasses, Source::Display]);
+                            }
+                            state.hear(Some(live))
+                        });
+                    }
                 }
                 Ok(Line::Event { event }) => match event.as_str() {
                     "connected" | "disconnected" => self.read(&Source::ALL),
+                    "maintenance_changed" => {
+                        self.read(&[Source::Firmware, Source::Display]);
+                        if let Some(socket) = self.0.socket.lock().unwrap().as_mut() {
+                            writeln!(socket, r#"{{"cmd":"status"}}"#).ok();
+                        }
+                    }
                     "config_reloaded" | "hands_state_changed" => {
-                        self.read(&[Source::Config]);
+                        if event == "config_reloaded" {
+                            self.read(&[Source::Config]);
+                        }
                         // States over the asked rate are dropped, and when the camera stops there
                         // is no later one. This gets the one that counts.
                         if let Some(socket) = self.0.socket.lock().unwrap().as_mut() {
@@ -416,7 +607,7 @@ impl System {
 
 /// Reports a second while nothing on screen moves with the head or a hand, and while it does.
 pub const QUIET_HZ: u32 = 2;
-pub const MOVING_HZ: u32 = 15;
+pub const MOVING_HZ: u32 = 30;
 pub const HIDDEN_HZ: u32 = 1;
 
 #[derive(Deserialize)]
@@ -543,6 +734,17 @@ mod tests {
         assert!(queue.add(set("mode-3d", "on")), "in the order they were asked for");
         let values: Vec<_> = queue.waiting.iter().map(|c| c.args.last().unwrap().as_str()).collect();
         assert_eq!(values, ["off", "3", "on"]);
+    }
+
+    #[test]
+    fn hands_subscription_requests_moving_hz() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        subscribe(&mut client, MOVING_HZ).unwrap();
+        let line = BufReader::new(server).lines().next().unwrap().unwrap();
+        let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(msg["cmd"], "subscribe");
+        assert_eq!(msg["rate_hz"], MOVING_HZ);
+        assert_eq!(msg["events_only"], false);
     }
 
     #[test]

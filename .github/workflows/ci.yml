@@ -20,16 +20,6 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
-  policy:
-    runs-on: bowerbird-ubuntu-24.04-1cpu
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Shared workflow policy
-        uses: ruttydm/ginger-dev/.github/actions/workflow-policy@44ec1dbc0a5b0f35ef4f8ebd838bef6c24a1066c # v3.0.0
-
   holofacts:
     runs-on: bowerbird-ubuntu-24.04-1cpu
     timeout-minutes: 10

@@ -326,21 +326,22 @@ const BONES: [&[usize]; 6] = [
 const FINGERTIPS: [usize; 5] = [4, 8, 12, 16, 20];
 const HANDS_HEIGHT: f32 = 236.0;
 
-/// Where the camera's picture lies in the view: as high as it, in the middle, never stretched.
-fn picture_in([w, h]: [f32; 2]) -> [f32; 4] {
-    let wide = (h * 4.0 / 3.0).min(w);
-    [(w - wide) / 2.0, 0.0, wide, h]
+/// Fit the negotiated camera image inside the available space. Old daemons used 4:3.
+fn picture_in([w, h]: [f32; 2], aspect: f32) -> [f32; 4] {
+    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 4.0 / 3.0 };
+    let wide = (h * aspect).min(w);
+    let high = (w / aspect).min(h);
+    [(w - wide) / 2.0, (h - high) / 2.0, wide, high]
 }
 
-fn point_in(size: [f32; 2], [x, y]: [f32; 2]) -> [f32; 2] {
-    let [left, top, wide, high] = picture_in(size);
+fn point_in(size: [f32; 2], [x, y]: [f32; 2], aspect: f32) -> [f32; 2] {
+    let [left, top, wide, high] = picture_in(size, aspect);
     [left + x.clamp(0.0, 1.0) * wide, top + y.clamp(0.0, 1.0) * high]
 }
 
-/// The joints of a hand in the view. `None` if the daemon sent another number of them.
-pub fn joints(hand: &TrackedHand, size: [f32; 2]) -> Option<[[f32; 2]; 21]> {
+pub fn joints(hand: &TrackedHand, size: [f32; 2], aspect: f32) -> Option<[[f32; 2]; 21]> {
     let all: &[[f32; 3]; 21] = hand.landmarks.as_slice().try_into().ok()?;
-    Some(all.map(|[x, y, _]| point_in(size, [x, y])))
+    Some(all.map(|[x, y, _]| point_in(size, [x, y], aspect)))
 }
 
 fn dot(s: Shape, [x, y]: [f32; 2], r: f32, color: Color) -> Shape {
@@ -353,13 +354,13 @@ fn ring(s: Shape, center: [f32; 2], r: f32, share: f32, width: f32, color: Color
     s.stroke_path(&Path::arc(center, r, -FRAC_PI_2, share * TAU - FRAC_PI_2), width, LineCap::Round, color)
 }
 
-fn skeleton(l: &Look, hand: &TrackedHand) -> El {
+fn skeleton(l: &Look, hand: &TrackedHand, aspect: f32) -> El {
     // Solid, since see-through bones would show where they cross.
     let (bone, core) = (l.page.mix(l.accent, 0.55), l.accent.mix(l.ink, 0.35));
     let (glow, pinch) = (l.accent.alpha(0.20), l.warn);
     let (key, hand) = (format!("hand-{}", hand.id), hand.clone());
     let drawn = canvas_with(move |size, _| {
-        let Some(at) = joints(&hand, size) else { return Shape::new() };
+        let Some(at) = joints(&hand, size, aspect) else { return Shape::new() };
         let mut s = Shape::new();
         for bones in BONES {
             s = s.stroke(bones.iter().map(|i| at[*i]).collect::<Vec<_>>(), 2.0, bone);
@@ -380,11 +381,11 @@ fn skeleton(l: &Look, hand: &TrackedHand) -> El {
 }
 
 /// Where a finger points, and how long it still has to stay there.
-fn cursor(l: &Look, g: &GestureState) -> El {
+fn cursor(l: &Look, g: &GestureState, aspect: f32) -> El {
     let (at, share) = (g.cursor, g.dwell_progress.clamp(0.0, 1.0));
     let (core, rest, done) = (l.ink, l.ink.alpha(0.22), l.good);
     let drawn = canvas_with(move |size, _| {
-        let at = point_in(size, at);
+        let at = point_in(size, at, aspect);
         let s = ring(dot(Shape::new(), at, 3.0, core), at, 13.0, 1.0, 2.5, rest);
         if share > 0.0 { ring(s, at, 13.0, share, 2.5, done) } else { s }
     });
@@ -392,10 +393,10 @@ fn cursor(l: &Look, g: &GestureState) -> El {
 }
 
 /// Below this line hands are typing, and mean nothing by it.
-fn keyboard_guard(l: &Look, y: f32) -> El {
+fn keyboard_guard(l: &Look, y: f32, aspect: f32) -> El {
     let (zone, line) = (l.ink.alpha(0.045), l.ink.alpha(0.34));
     let drawn = canvas_with(move |[w, h], _| {
-        let y = y * h;
+        let y = point_in([w, h], [0., y], aspect)[1];
         let dashes = StrokeStyle::new().with_cap(LineCap::Butt).with_dash_array([5.0, 5.0]);
         Shape::new().rect([0.0, y, w, h - y], zone).stroke_styled([[0.0, y], [w, y]], false, 1.0, dashes, line)
     });
@@ -413,6 +414,7 @@ fn keyboard_guard(l: &Look, y: f32) -> El {
 pub fn hands_view(l: &Look, on: bool, hands: Option<&Hands>, guard: Option<f32>) -> El {
     let nothing = Hands::default();
     let h = hands.filter(|_| on).unwrap_or(&nothing);
+    let aspect = h.aspect_ratio;
     let broken = h.error.is_some();
     let seen = if broken { &[][..] } else { &h.hands[..] };
     let gesture = h.gesture.name().filter(|_| !seen.is_empty());
@@ -447,7 +449,7 @@ pub fn hands_view(l: &Look, on: bool, hands: Option<&Hands>, guard: Option<f32>)
             }
         }
         // The corners of what the camera sees.
-        let [left, top, wide, high] = picture_in(size);
+        let [left, top, wide, high] = picture_in(size, aspect);
         for (x, inward) in [(left + 8.0, 12.0), (left + wide - 8.0, -12.0)] {
             for (y, down) in [(top + 8.0, 12.0), (top + high - 8.0, -12.0)] {
                 s = s.stroke([[x + inward, y], [x, y], [x, y + down]], 1.25, corner);
@@ -466,7 +468,7 @@ pub fn hands_view(l: &Look, on: bool, hands: Option<&Hands>, guard: Option<f32>)
         .clip_rounded(11.0)
         .fill(l.card)
         .child(behind(ground).key("ground").a11y_hidden())
-        .children(guard.map(|y| keyboard_guard(l, y).opacity(if on { 1.0 } else { 0.5 })));
+        .children(guard.map(|y| keyboard_guard(l, y, aspect).opacity(if on { 1.0 } else { 0.5 })));
 
     if seen.is_empty() {
         let (picture, light) = if broken { (&icons::WARNING, l.warn) } else { (&icons::HANDS, l.muted) };
@@ -486,19 +488,21 @@ pub fn hands_view(l: &Look, on: bool, hands: Option<&Hands>, guard: Option<f32>)
     }
     for hand in seen {
         let typing = guard.is_some_and(|y| hand.palm_center[1] > y);
-        view = view.child(skeleton(l, hand).opacity(if typing { 0.35 } else { 1.0 }));
+        view = view.child(skeleton(l, hand, aspect).opacity(if typing { 0.35 } else { 1.0 }));
     }
     let points = h.gesture.kind == "point_dwell" || h.gesture.dwell_progress > 0.0;
-    view = view.children((!seen.is_empty() && points).then(|| cursor(l, &h.gesture)));
+    view = view.children((!seen.is_empty() && points).then(|| cursor(l, &h.gesture, aspect)));
 
     let pill = |key: &'static str, fill: Color| {
         row().key(key).a11y_hidden().h(22.0).px(9.0).gap(7.0).items_center().radius(7.0).fill(fill)
     };
     if on && !broken && h.active {
         let (words, light) = if h.sleeping { ("Sleeping", l.warn) } else { ("Live", l.good) };
+        let rate =
+            if h.fps.is_finite() && h.fps > 0.0 { format!("{words} · {:.1} fps", h.fps) } else { words.to_string() };
         let status = pill("status", l.page.mix(l.ink, 0.10))
             .child(el().key("light").size(6.0, 6.0).radius(3.0).fill(light))
-            .child(text(format!("{words} · {:.0} fps", h.fps)).key("text").font(digits(LABEL)).color(l.ink));
+            .child(text(rate).key("text").font(digits(LABEL)).color(l.ink));
         view = view.child(status.pin(Some(10.0), Some(10.0), None, None));
     }
     view.children(gesture.map(|name| {

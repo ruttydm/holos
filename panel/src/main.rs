@@ -91,6 +91,7 @@ fn app() -> App<State> {
 fn on_key(s: &mut State, key: &KeyEvent, tx: &mut Tx) -> bool {
     match &key.key {
         Key::Escape if s.deleting.is_some() => s.deleting = None,
+        Key::Escape if s.fw_open && !s.in_maintenance() => s.close_firmware_review(),
         Key::Escape => tx.close_window(),
         Key::Command('r') => s.refresh(),
         Key::Command(digit) => {

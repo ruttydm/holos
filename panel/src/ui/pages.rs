@@ -7,7 +7,10 @@ use super::parts::{
     CONTROL, Range, Tone, button, card, choice, fact, folded, icon_button, notice, section, slider, toggle, told,
 };
 use super::{icons, scenery};
-use crate::model::{Mode, Pose, Profile, Sensitivity, Style, color_name, is_on};
+use crate::model::{
+    FirmwareCheck, FirmwareSupport, Mode, Pose, Profile, SafetyCheck, Sensitivity, Style,
+    color_name, is_on,
+};
 use crate::state::State;
 use crate::theme::{BODY, GLIDE, LABEL, Look, NOTE, STRONG, digits};
 
@@ -16,6 +19,9 @@ fn owned(options: &[(&str, &'static str)]) -> Vec<(String, &'static str)> {
 }
 
 pub fn glasses(s: &State) -> Vec<El> {
+    if s.fw_open || s.in_maintenance() {
+        return firmware_detail_view(s);
+    }
     let l = &s.look;
     let unknown = Default::default();
     let g = s.glasses.as_ref().filter(|g| g.connected).unwrap_or(&unknown);
@@ -180,10 +186,526 @@ pub fn glasses(s: &State) -> Vec<El> {
             .px(12.0)
             .wrap()
     });
+    let fw_card = firmware_summary_card(s);
     let mut page = vec![first];
     page.extend(locked);
-    page.extend([picture, screen, power, less].into_iter().flatten());
+    page.extend([picture, screen, power, fw_card, less].into_iter().flatten());
     page
+}
+
+fn firmware_summary_card(s: &State) -> Option<El> {
+    let l = &s.look;
+    let g = s.glasses.as_ref().filter(|g| g.connected);
+    let fw = s.fw_status.as_ref();
+    let bootloader = fw.is_some_and(|f| f.bootloader_detected);
+    if g.is_none() && !bootloader && !fw.is_some_and(|f| f.connected) {
+        return None;
+    }
+
+    let model = fw
+        .and_then(|f| f.product_name.clone())
+        .or_else(|| g.and_then(|g| g.product_name.clone()))
+        .unwrap_or_else(|| super::product(s));
+    let installed_short = fw
+        .and_then(|f| f.installed.short_sw())
+        .or_else(|| {
+            g.and_then(|g| g.sw_version.as_deref()).map(|v| {
+                let parts: Vec<&str> = v.split('.').collect();
+                if parts.len() >= 3 { format!("{}.{}.{}", parts[0], parts[1], parts[2]) } else { v.to_owned() }
+            })
+        });
+
+    if bootloader {
+        let recover = button(l, "fw-recover", "Open recovery", Some(&icons::WARNING), Tone::Danger, s.fw_busy.is_none(), |s, _| {
+            s.open_firmware_review();
+        });
+        return Some(section(
+            l,
+            "firmware",
+            "Firmware",
+            [told(
+                l,
+                "fw-boot",
+                &format!("{model} · Bootloader mode"),
+                "Detected in U-Boot recovery mode (3318:043d). Open official recovery guidance.",
+                Some(recover),
+            )],
+        ));
+    }
+
+    let support = fw.map(|f| &f.support);
+    match support {
+        Some(FirmwareSupport::GuidedWebHid { .. }) => {
+            let busy = s.fw_busy.is_some();
+            let (note, action) = match &s.fw_check {
+                Some(chk) if chk.update_available => {
+                    let cur = chk.installed_label.as_deref().or(installed_short.as_deref()).unwrap_or("?");
+                    let tgt = chk.target_label.as_deref().unwrap_or("new");
+                    let btn = button(l, "fw-review", "Review update", Some(&icons::SHIELD), Tone::Main, !busy, |s, _| {
+                        s.open_firmware_review();
+                    });
+                    (format!("Version {cur} · {tgt} available"), btn)
+                }
+                Some(chk) => {
+                    let cur = chk.installed_label.as_deref().or(installed_short.as_deref()).unwrap_or("?");
+                    let btn = button(l, "fw-review", "Review", None, Tone::Plain, !busy, |s, _| {
+                        s.open_firmware_review();
+                    });
+                    (format!("Version {cur} · Up to date"), btn)
+                }
+                None => {
+                    let cur = installed_short.as_deref().map(|v| format!("Version {v}")).unwrap_or_else(|| "Ready to check official releases".into());
+                    let label = s.fw_busy.unwrap_or("Check updates");
+                    let btn = button(l, "fw-check", label, Some(&icons::REFRESH), Tone::Plain, !busy, |s, _| {
+                        s.check_firmware();
+                    });
+                    (cur, btn)
+                }
+            };
+            Some(section(l, "firmware", "Firmware", [told(l, "fw-row", &model, &note, Some(action))]))
+        }
+        Some(FirmwareSupport::VendorInstructions { label, url, summary, .. }) => {
+            let url_owned = url.clone();
+            let open = button(l, "fw-vendor-url", label, Some(&icons::EXTERNAL), Tone::Plain, true, move |s, _| {
+                s.open_vendor_url(&url_owned);
+            });
+            let note = match &installed_short {
+                Some(v) => format!("Version {v} · {summary}"),
+                None => summary.clone(),
+            };
+            Some(section(l, "firmware", "Firmware", [told(l, "fw-vendor", &model, &note, Some(open))]))
+        }
+        Some(FirmwareSupport::Unsupported) | None => {
+            let note = match &installed_short {
+                Some(v) => format!("Version {v} · Official updater is not configured for this device in Holos."),
+                None => "Official updater is not configured for this device in Holos.".into(),
+            };
+            Some(section(l, "firmware", "Firmware", [told(l, "fw-unsupported", &model, &note, None)]))
+        }
+    }
+}
+
+fn firmware_detail_view(s: &State) -> Vec<El> {
+    let l = &s.look;
+    let in_maint = s.in_maintenance();
+    let busy = s.fw_busy;
+    let fw = s.fw_status.as_ref();
+    let chk = s.fw_check.as_ref();
+    let pre = s.fw_preflight.as_ref();
+    let ver = s.fw_verify.as_ref();
+
+    let model = fw
+        .and_then(|f| f.product_name.clone())
+        .or_else(|| s.glasses.as_ref().and_then(|g| g.product_name.clone()))
+        .unwrap_or_else(|| super::product(s));
+    let hw = fw
+        .and_then(|f| f.hw_version.as_deref())
+        .or_else(|| s.glasses.as_ref().and_then(|g| g.hw_version.as_deref()))
+        .unwrap_or("");
+    let cur = chk
+        .and_then(|c| c.installed_label.as_deref())
+        .or_else(|| fw.and_then(|f| f.installed.short_sw().map(|_| "")).filter(|_| false))
+        .map(str::to_owned)
+        .or_else(|| fw.and_then(|f| f.installed.short_sw()))
+        .unwrap_or_else(|| "?".into());
+    let tgt = chk
+        .and_then(|c| c.target_label.clone())
+        .or_else(|| fw.and_then(|f| f.session.as_ref()?.expected_versions.as_ref()?.short_sw()));
+
+    let mut page = Vec::new();
+
+    // Header row: back button (outside maintenance) + title + version subtitle
+    let mut top = row().key("fw-header").items_center().gap(8.0).px(4.0);
+    if !in_maint {
+        top = top.child(button(l, "fw-back", "Glasses", Some(&icons::BACK), Tone::Plain, true, |s, _| {
+            s.close_firmware_review();
+        }));
+    }
+    let heading = if in_maint { "Firmware maintenance" } else { "Firmware update" };
+    let mut sub_parts = vec![model];
+    if !hw.is_empty() {
+        sub_parts.push(hw.to_owned());
+    }
+    if let Some(t) = &tgt {
+        sub_parts.push(format!("{cur} → {t}"));
+    } else if cur != "?" {
+        sub_parts.push(format!("v{cur}"));
+    }
+    top = top.child(
+        col()
+            .key("fw-titles")
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(1.0)
+            .child(text(heading).key("title").font(STRONG).color(l.ink))
+            .child(text(sub_parts.join(" · ")).key("sub").font(NOTE).color(l.muted).wrap()),
+    );
+    page.push(top);
+
+    if let Some(err) = &s.fw_error {
+        page.push(notice(l, "fw-err", &icons::WARNING, "Action did not complete", err, None));
+    }
+
+    // Active Maintenance Mode flow
+    if in_maint {
+        let phase = s.maintenance_phase().unwrap_or("quiesced");
+        let banner_note = match phase {
+            "quiesced" => "Holos daemon, bar hotplug hooks, and sleep/shutdown are paused. Open XREAL's official WebHID updater on your laptop display to perform the flash.",
+            "recovery_needed" => "The glasses are in bootloader/recovery state (3318:043d). Open XREAL's official recovery portal on your laptop display (wipes user data and restores v1.8.1).",
+            "outcome_unknown" => "Update outcome is unverified. Hardware automation stays paused until you verify the glasses or explicitly release maintenance.",
+            "verified" | "degraded" => "Verification ran. Review the diagnostics below before finishing maintenance and resuming Holos.",
+            _ => "Continue in XREAL's official updater. Keep the glasses connected and your laptop open. The display may disconnect and return. Click Verify once XREAL reports 100% complete.",
+        };
+        page.push(notice(l, "fw-maint-banner", &icons::SHIELD, &format!("Maintenance active · {phase}"), banner_note, None));
+
+        // Primary maintenance action buttons
+        let mut actions = row().key("fw-maint-actions").flex_wrap().gap(8.0).px(4.0);
+        let can_click = busy.is_none();
+        match phase {
+            "quiesced" => {
+                actions = actions
+                    .child(button(
+                        l,
+                        "fw-open-updater",
+                        busy.unwrap_or("Open official updater"),
+                        Some(&icons::EXTERNAL),
+                        Tone::Main,
+                        can_click,
+                        |s, _| s.open_vendor_updater(false),
+                    ))
+                    .child(button(l, "fw-cancel", "Cancel maintenance", None, Tone::Plain, can_click, |s, _| {
+                        s.cancel_firmware(false);
+                    }));
+            }
+            "recovery_needed" => {
+                actions = actions
+                    .child(button(
+                        l,
+                        "fw-open-recovery",
+                        busy.unwrap_or("Open official recovery"),
+                        Some(&icons::EXTERNAL),
+                        Tone::Danger,
+                        can_click,
+                        |s, _| s.open_vendor_updater(true),
+                    ))
+                    .child(button(l, "fw-verify", "Verify again", Some(&icons::REFRESH), Tone::Plain, can_click, |s, _| {
+                        s.verify_firmware();
+                    }))
+                    .child(button(l, "fw-force-finish", "Release manually", None, Tone::Plain, can_click, |s, _| {
+                        s.finish_firmware(true);
+                    }));
+            }
+            "verified" | "degraded" => {
+                actions = actions
+                    .child(button(
+                        l,
+                        "fw-finish",
+                        busy.unwrap_or("Finish maintenance"),
+                        Some(&icons::CHECK),
+                        Tone::Main,
+                        can_click,
+                        |s, _| s.finish_firmware(false),
+                    ))
+                    .child(button(l, "fw-verify", "Verify again", Some(&icons::REFRESH), Tone::Plain, can_click, |s, _| {
+                        s.verify_firmware();
+                    }));
+            }
+            _ => {
+                actions = actions
+                    .child(button(
+                        l,
+                        "fw-verify",
+                        busy.unwrap_or("Update finished — verify"),
+                        Some(&icons::CHECK),
+                        Tone::Main,
+                        can_click,
+                        |s, _| s.verify_firmware(),
+                    ))
+                    .child(button(
+                        l,
+                        "fw-return-updater",
+                        "Return to updater",
+                        Some(&icons::EXTERNAL),
+                        Tone::Plain,
+                        can_click,
+                        |s, _| s.open_vendor_updater(false),
+                    ))
+                    .child(button(
+                        l,
+                        "fw-open-recovery",
+                        "Recovery portal",
+                        Some(&icons::WARNING),
+                        Tone::Danger,
+                        can_click,
+                        |s, _| s.open_vendor_updater(true),
+                    ));
+                if phase == "outcome_unknown" {
+                    actions = actions.child(button(
+                        l,
+                        "fw-force-finish",
+                        "Release manually",
+                        None,
+                        Tone::Plain,
+                        can_click,
+                        |s, _| s.finish_firmware(true),
+                    ));
+                }
+            }
+        }
+        page.push(actions);
+
+        if let Some(v) = ver {
+            page.push(verify_results_section(s, v));
+        }
+        return page;
+    }
+
+    // Pre-maintenance Review & Safety Preflight view
+    if let Some(advisory) = pre.and_then(|p| p.host_advisory.as_deref()) {
+        page.push(notice(l, "fw-host-advisory", &icons::WARNING, "Experimental Linux host", advisory, None));
+    }
+
+    if let Some(c) = chk {
+        page.push(release_details_section(s, c));
+    }
+
+    // Preflight checklist section
+    let mut check_rows = Vec::new();
+    if let Some(p) = pre {
+        for c in &p.checks {
+            check_rows.push(safety_check_row(s, c));
+        }
+    } else {
+        check_rows.push(told(
+            l,
+            "fw-pre-pending",
+            "Host readiness checks",
+            busy.unwrap_or("Click Recheck to run automated Linux safety checks."),
+            None,
+        ));
+    }
+    page.push(section(l, "fw-preflight", "Before updating", check_rows));
+
+    // Recovery & risk disclosure + mandatory acknowledgement toggle
+    let rec_notice = chk
+        .and_then(|c| c.recovery.as_ref().map(|r| r.notice.clone()))
+        .unwrap_or_else(|| {
+            "Official recovery flashes v1.8.1 and erases user data on the glasses. Your currently installed version cannot be restored through XREAL's web portal.".into()
+        });
+    let ack_row = toggle(
+        l,
+        "fw-ack",
+        "Acknowledge recovery & compatibility risk",
+        &rec_notice,
+        Some(s.fw_ack_risk),
+        true,
+        |s, _| s.toggle_fw_ack(),
+    );
+    page.push(section(l, "fw-recovery", "Recovery & risk", [ack_row]));
+
+    // Footer actions
+    let bootloader = fw.is_some_and(|f| f.bootloader_detected);
+    let ready = pre.is_some_and(|p| p.ready) && s.fw_ack_risk && busy.is_none();
+    let prepare_label = if let Some(b) = busy {
+        b
+    } else if bootloader {
+        "Prepare recovery"
+    } else {
+        "Prepare update"
+    };
+    let footer = row()
+        .key("fw-review-actions")
+        .flex_wrap()
+        .gap(8.0)
+        .px(4.0)
+        .justify_end()
+        .child(button(l, "fw-recheck", "Recheck", Some(&icons::REFRESH), Tone::Plain, busy.is_none(), |s, _| {
+            s.recheck_firmware_preflight();
+        }))
+        .child(button(
+            l,
+            "fw-prepare",
+            prepare_label,
+            Some(&icons::SHIELD),
+            if bootloader { Tone::Danger } else { Tone::Main },
+            ready,
+            move |s, _| s.prepare_firmware(bootloader),
+        ));
+    page.push(footer);
+    page
+}
+
+fn release_details_section(s: &State, chk: &FirmwareCheck) -> El {
+    let l = &s.look;
+    let mut rows = Vec::new();
+    if let Some(date) = &chk.change_date {
+        rows.push(fact(l, "Release date", date.clone()));
+    }
+    for entry in chk.changelog.iter().take(5) {
+        let joined = entry.features.join(" ");
+        rows.push(told(l, &format!("cl-{}", entry.title), &entry.title, &joined, None));
+    }
+    for (idx, note) in chk.notes.iter().enumerate() {
+        rows.push(told(l, &format!("fw-note-{idx}"), "Note", note, None));
+    }
+    if !chk.components.is_empty() {
+        let toggle_builds = button(
+            l,
+            "fw-builds-btn",
+            if s.fw_show_builds { "Hide builds" } else { "Component builds" },
+            None,
+            Tone::Plain,
+            true,
+            |s, _| s.toggle_fw_builds(),
+        );
+        rows.push(told(l, "fw-builds-toggle", "Detailed versions", "SoC (MCU), DSP, and Pilot images", Some(toggle_builds)));
+        let comp_rows: Vec<El> = chk
+            .components
+            .iter()
+            .map(|c| {
+                let val = format!(
+                    "{} → {}",
+                    c.installed.as_deref().unwrap_or("?"),
+                    c.target.as_deref().unwrap_or("?")
+                );
+                fact(l, &c.label, val)
+            })
+            .collect();
+        rows.push(folded("fw-builds-fold", s.fw_show_builds, comp_rows));
+    }
+    section(l, "fw-release", "Release notes", rows)
+}
+
+fn safety_check_row(s: &State, c: &SafetyCheck) -> El {
+    let l = &s.look;
+    let (badge_txt, badge_color) = match c.result.as_str() {
+        "pass" => ("✓", l.good),
+        "warn" => ("!", l.warn),
+        _ => ("✕", l.bad),
+    };
+    let mut note = c.message.clone();
+    if c.result != "pass" {
+        if let Some(rem) = &c.remediation {
+            note.push('\n');
+            note.push_str(rem);
+        }
+    }
+    let end = match c.action.as_deref() {
+        Some("laptop_on") if c.result != "pass" => Some(button(
+            l,
+            format!("fix-{}", c.id),
+            "Turn on laptop display",
+            None,
+            Tone::Main,
+            true,
+            |s, _| s.set_laptop_screen(true),
+        )),
+        Some("set_2d") if c.result != "pass" => Some(button(
+            l,
+            format!("fix-{}", c.id),
+            "Switch to 2D",
+            None,
+            Tone::Main,
+            s.in_reach(),
+            |s, _| s.set_3d(false),
+        )),
+        Some("audio_test") => Some(button(
+            l,
+            "fw-audio-test",
+            "Test audio",
+            None,
+            Tone::Plain,
+            s.fw_busy.is_none(),
+            |s, _| s.test_firmware_audio(),
+        )),
+        _ => None,
+    };
+    row()
+        .key(format!("chk-{}", c.id))
+        .min_h(36.0)
+        .px(8.0)
+        .py(6.0)
+        .gap(10.0)
+        .items_center()
+        .child(
+            el().key("badge")
+                .size(20.0, 20.0)
+                .radius(10.0)
+                .fill(badge_color.alpha(0.18))
+                .center()
+                .child(text(badge_txt).key("mark").font(STRONG).color(badge_color)),
+        )
+        .child(
+            col()
+                .key("words")
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(c.title.clone()).key("title").font(BODY).color(l.ink).truncate())
+                .child(text(note).key("note").font(NOTE).color(l.muted).wrap()),
+        )
+        .children(end)
+}
+
+fn verify_results_section(s: &State, v: &crate::model::FirmwareVerify) -> El {
+    let l = &s.look;
+    let outcome_label = match v.outcome.as_str() {
+        "verified" => "Verified",
+        "updated_with_warnings" => "Updated with warnings",
+        "unchanged" => "Unchanged",
+        "recovery_needed" => "Recovery needed",
+        _ => "Incomplete / unknown",
+    };
+    let mut rows = vec![told(l, "ver-summary", outcome_label, &v.summary, None)];
+    for c in &v.checks {
+        rows.push(safety_check_row(s, c));
+    }
+    if v.audio_sink_found {
+        let heard = row()
+            .key("fw-audio-confirm")
+            .flex_wrap()
+            .gap(6.0)
+            .child(button(
+                l,
+                "fw-audio-ok",
+                "Clear audio",
+                Some(&icons::CHECK),
+                if s.fw_audio_ok == Some(true) { Tone::Main } else { Tone::Plain },
+                true,
+                |s, _| s.confirm_fw_audio(true),
+            ))
+            .child(button(
+                l,
+                "fw-audio-bad",
+                "Distorted",
+                Some(&icons::WARNING),
+                if s.fw_audio_ok == Some(false) { Tone::Danger } else { Tone::Plain },
+                true,
+                |s, _| s.confirm_fw_audio(false),
+            ));
+        rows.push(
+            col()
+                .key("fw-audio-check")
+                .px(8.0)
+                .py(8.0)
+                .gap(8.0)
+                .child(
+                    col()
+                        .key("words")
+                        .gap(1.0)
+                        .child(text("Stereo speaker check").key("title").font(BODY).color(l.ink).wrap())
+                        .child(
+                            text("Confirm left & right audio sounded clear after the DSP update.")
+                                .key("note")
+                                .font(NOTE)
+                                .color(l.muted)
+                                .wrap(),
+                        ),
+                )
+                .child(heard),
+        );
+    }
+    section(l, "fw-verify-results", "Post-update verification", rows)
 }
 
 /// The hands, with or without glasses.
@@ -191,7 +713,8 @@ pub fn hands(s: &State) -> Vec<El> {
     let l = &s.look;
     let live = s.hands();
     // Without the daemon there is no camera, whatever is saved.
-    let on = s.camera_on() == Some(true) && s.live.is_some();
+    let external = live.is_some_and(|h| h.active && matches!(h.source.as_str(), "external" | "injected"));
+    let on = external || (s.camera_on() == Some(true) && s.live.is_some());
     let mode = s.hands_mode();
     let known = s.flag("hands.enabled").is_some() || live.is_some();
     let guard = s.number("hands.keyboard_guard_y").map(|y| y as f32);
@@ -324,10 +847,10 @@ fn gestures(s: &State) -> El {
     let workspace = |to| ["hyprctl", "dispatch", "workspace", to];
     let dial = match s.config.as_ref().and_then(|c| c.text("hands.desktop_bindings.wrist_dial")) {
         None => "–",
-        Some("none") => "Nothing",
-        // Without glasses the daemon turns the volume, whatever is chosen.
-        Some("auto" | "brightness") if s.has_glasses() => "Glasses brightness",
-        Some(_) => "Volume",
+        Some("auto" | "brightness") if s.live.as_ref().is_some_and(|l| l.connected) => "Glasses brightness",
+        Some("brightness") => "Needs connected glasses",
+        Some("auto" | "volume") => "Volume",
+        Some(_) => "Nothing",
     };
     let mut rows = vec![
         fact(l, "Pinch + Swipe Left", does("swipe_left", &workspace("r-1"), "Previous workspace")),

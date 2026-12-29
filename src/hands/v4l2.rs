@@ -215,14 +215,58 @@ struct MmapBuf {
 
 unsafe impl Send for MmapBuf {}
 
+// Also unmaps buffers if a later QUERYBUF, QBUF or STREAMON fails during open.
+impl Drop for MmapBuf {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.ptr.cast(), self.len);
+        }
+    }
+}
+
+fn retry_busy<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for attempt in 0..6 {
+        match op() {
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) && attempt < 5 => {
+                std::thread::sleep(std::time::Duration::from_millis(60))
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
+}
+
+// Minimum valid payload, allowing padding between rows but not requiring it
+// after the final row. Both formats store chroma in complete pixel pairs.
+fn layout(fmt: u32, w: usize, h: usize, stride: usize) -> Option<(usize, usize)> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let pairs = w.div_ceil(2);
+    let (row, rows) = match fmt {
+        FOURCC_NV12 => (pairs.checked_mul(2)?, h.checked_add(h.div_ceil(2))?),
+        FOURCC_YUYV => (pairs.checked_mul(4)?, h),
+        _ => return None,
+    };
+    if stride < row {
+        return None;
+    }
+    Some((
+        stride.checked_mul(rows - 1)?.checked_add(row)?,
+        w.checked_mul(h)?.checked_mul(3)?,
+    ))
+}
+
 pub struct V4l2Camera {
     file: File,
     bufs: Vec<MmapBuf>,
+    pub path: String,
     pub width: u32,
     pub height: u32,
     pub stride: u32,
     pub pixelformat: u32,
     streaming: bool,
+    payload: usize,
 }
 
 impl V4l2Camera {
@@ -237,63 +281,72 @@ impl V4l2Camera {
                 .ok_or_else(|| "No V4L2 capture camera found under /dev/video*".to_string())?,
         };
 
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&path)
-            .map_err(|e| format!("Failed to open camera {path}: {e}"))?;
+        let busy = |e: io::Error| match e.raw_os_error() {
+            Some(libc::EBUSY) => format!("Camera {path} is busy (in use by another app)"),
+            _ => format!("Camera {path}: {e}"),
+        };
+        let file = retry_busy(|| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+        })
+        .map_err(busy)?;
 
-        // Try preferred pixel formats: NV12 (Apple ISP) then YUYV (UVC webcams).
-        // Retry briefly on EBUSY in case another consumer just released the device.
-        let mut chosen_fmt = None;
-        let mut last_err: Option<io::Error> = None;
-        'retry: for attempt in 0..6 {
-            for &fourcc in &[FOURCC_NV12, FOURCC_YUYV] {
+        let mut pix = retry_busy(|| {
+            let mut last_err = None;
+            for fourcc in [FOURCC_NV12, FOURCC_YUYV] {
                 let mut fmt: V4l2Format = unsafe { std::mem::zeroed() };
                 fmt.buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
                 fmt.pix.width = req_w;
                 fmt.pix.height = req_h;
                 fmt.pix.pixelformat = fourcc;
                 if unsafe { libc::ioctl(file.as_raw_fd(), VIDIOC_S_FMT, &mut fmt) } == 0 {
-                    if fmt.pix.pixelformat == FOURCC_NV12 || fmt.pix.pixelformat == FOURCC_YUYV {
-                        chosen_fmt = Some(fmt.pix);
-                        break 'retry;
+                    if matches!(fmt.pix.pixelformat, FOURCC_NV12 | FOURCC_YUYV) {
+                        return Ok(fmt.pix);
                     }
                 } else {
-                    last_err = Some(io::Error::last_os_error());
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EBUSY) {
+                        return Err(err);
+                    }
+                    last_err = Some(err);
                 }
             }
-            if last_err
-                .as_ref()
-                .and_then(|e| e.raw_os_error())
-                == Some(libc::EBUSY)
-                && attempt < 5
-            {
-                std::thread::sleep(std::time::Duration::from_millis(60));
-                continue;
-            }
-            break;
+            Err(last_err.unwrap_or_else(|| io::Error::other("NV12 and YUYV unsupported")))
+        })
+        .map_err(busy)?;
+        if pix.bytesperline == 0 {
+            let pair_bytes = if pix.pixelformat == FOURCC_NV12 { 2 } else { 4 };
+            pix.bytesperline = pix
+                .width
+                .div_ceil(2)
+                .checked_mul(pair_bytes)
+                .ok_or("Invalid video width")?;
         }
-        let pix = chosen_fmt.ok_or_else(|| match last_err {
-            Some(e) if e.raw_os_error() == Some(libc::EBUSY) => {
-                format!("Camera {path} is busy (in use by another app)")
+        let (payload, _) = layout(
+            pix.pixelformat,
+            pix.width as usize,
+            pix.height as usize,
+            pix.bytesperline as usize,
+        )
+        .filter(|(bytes, _)| *bytes <= u32::MAX as usize)
+        .ok_or_else(|| format!("Invalid frame dimensions or stride on {path}"))?;
+        let req = retry_busy(|| {
+            let mut req: V4l2RequestBuffers = unsafe { std::mem::zeroed() };
+            req.count = 4;
+            req.buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            req.memory = V4L2_MEMORY_MMAP;
+            if unsafe { libc::ioctl(file.as_raw_fd(), VIDIOC_REQBUFS, &mut req) } != 0 {
+                Err(io::Error::last_os_error())
+            } else if req.count == 0 {
+                Err(io::Error::other("VIDIOC_REQBUFS returned no buffers"))
+            } else {
+                Ok(req)
             }
-            Some(e) => format!("Failed configuring {path} for NV12/YUYV capture: {e}"),
-            None => format!("Camera {path} does not support NV12 or YUYV capture"),
-        })?;
-
-        let mut req: V4l2RequestBuffers = unsafe { std::mem::zeroed() };
-        req.count = 4;
-        req.buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        req.memory = V4L2_MEMORY_MMAP;
-        if unsafe { libc::ioctl(file.as_raw_fd(), VIDIOC_REQBUFS, &mut req) } != 0 || req.count == 0
-        {
-            return Err(format!(
-                "VIDIOC_REQBUFS failed on {path}: {}",
-                io::Error::last_os_error()
-            ));
-        }
+        })
+        .map_err(busy)?;
 
         let mut bufs = Vec::with_capacity(req.count as usize);
         for idx in 0..req.count {
@@ -306,6 +359,9 @@ impl V4l2Camera {
                     "VIDIOC_QUERYBUF failed: {}",
                     io::Error::last_os_error()
                 ));
+            }
+            if (buf.length as usize) < payload {
+                return Err(format!("Short capture buffer on {path}"));
             }
             let ptr = unsafe {
                 libc::mmap(
@@ -324,8 +380,15 @@ impl V4l2Camera {
                 ptr: ptr as *mut u8,
                 len: buf.length as usize,
             });
-            if unsafe { libc::ioctl(file.as_raw_fd(), VIDIOC_QBUF, &mut buf) } != 0 {
-                return Err(format!("VIDIOC_QBUF failed: {}", io::Error::last_os_error()));
+            let mut qbuf: V4l2Buffer = unsafe { std::mem::zeroed() };
+            qbuf.index = idx;
+            qbuf.buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            qbuf.memory = V4L2_MEMORY_MMAP;
+            if unsafe { libc::ioctl(file.as_raw_fd(), VIDIOC_QBUF, &mut qbuf) } != 0 {
+                return Err(format!(
+                    "VIDIOC_QBUF failed: {}",
+                    io::Error::last_os_error()
+                ));
             }
         }
 
@@ -340,17 +403,24 @@ impl V4l2Camera {
         Ok(Self {
             file,
             bufs,
+            path,
             width: pix.width,
             height: pix.height,
-            stride: pix.bytesperline.max(pix.width),
+            stride: pix.bytesperline,
+            payload,
             pixelformat: pix.pixelformat,
             streaming: true,
         })
     }
 
-    /// Capture one frame and write RGB24 pixels (mirrored horizontally for natural hand control)
-    /// into `rgb_out` (resized to `width * height * 3`).
-    pub fn read_rgb_frame(&mut self, rgb_out: &mut Vec<u8>, timeout_ms: i32) -> Result<bool, String> {
+    /// Dequeue one raw NV12/YUYV frame, copy it into `raw_out`, and immediately re-queue
+    /// the kernel buffer with a clean `V4l2Buffer`. Fast (<0.2 ms) so real-time ISP drivers
+    /// like Apple Silicon `apple-isp` never starve and stall their DMA ring.
+    pub fn read_raw_frame(
+        &mut self,
+        raw_out: &mut Vec<u8>,
+        timeout_ms: i32,
+    ) -> Result<bool, String> {
         let mut pfd = libc::pollfd {
             fd: self.file.as_raw_fd(),
             events: libc::POLLIN,
@@ -367,47 +437,103 @@ impl V4l2Camera {
             }
             return Err(format!("camera poll error: {err}"));
         }
+        if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err(format!(
+                "camera poll device error (revents=0x{:x})",
+                pfd.revents
+            ));
+        }
 
+        if pfd.revents & libc::POLLIN == 0 {
+            return Ok(false);
+        }
         let mut buf: V4l2Buffer = unsafe { std::mem::zeroed() };
         buf.buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         buf.memory = V4L2_MEMORY_MMAP;
         if unsafe { libc::ioctl(self.file.as_raw_fd(), VIDIOC_DQBUF, &mut buf) } != 0 {
             let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::WouldBlock {
+            if matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) {
                 return Ok(false);
             }
             return Err(format!("VIDIOC_DQBUF failed: {err}"));
         }
 
-        let idx = buf.index as usize;
-        let result = if let Some(slot) = self.bufs.get(idx) {
-            let used = (buf.bytesused as usize).min(slot.len);
-            let slice = unsafe { std::slice::from_raw_parts(slot.ptr, used) };
-            rgb_out.resize((self.width * self.height * 3) as usize, 0);
-            match self.pixelformat {
-                FOURCC_NV12 => nv12_to_rgb_mirrored(
-                    slice,
-                    self.width as usize,
-                    self.height as usize,
-                    self.stride as usize,
-                    rgb_out,
-                ),
-                FOURCC_YUYV => yuyv_to_rgb_mirrored(
-                    slice,
-                    self.width as usize,
-                    self.height as usize,
-                    self.stride as usize,
-                    rgb_out,
-                ),
-                _ => {}
-            }
-            Ok(true)
-        } else {
-            Ok(false)
-        };
+        let idx = buf.index;
+        let slot = self
+            .bufs
+            .get(idx as usize)
+            .ok_or_else(|| format!("Invalid buffer index {idx}"))?;
+        const V4L2_BUF_FLAG_ERROR: u32 = 0x0040;
+        let copied = buf.flags & V4L2_BUF_FLAG_ERROR == 0
+            && (self.payload..=slot.len).contains(&(buf.bytesused as usize));
+        if copied {
+            let slice = unsafe { std::slice::from_raw_parts(slot.ptr, self.payload) };
+            raw_out.clear();
+            raw_out.extend_from_slice(slice);
+        }
 
-        let _ = unsafe { libc::ioctl(self.file.as_raw_fd(), VIDIOC_QBUF, &mut buf) };
-        result
+        // Always re-queue with a freshly zeroed V4l2Buffer and propagate errors so buffers
+        // are never silently leaked from the kernel ring.
+        let mut qbuf: V4l2Buffer = unsafe { std::mem::zeroed() };
+        qbuf.index = idx;
+        qbuf.buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        qbuf.memory = V4L2_MEMORY_MMAP;
+        if unsafe { libc::ioctl(self.file.as_raw_fd(), VIDIOC_QBUF, &mut qbuf) } != 0 {
+            return Err(format!(
+                "VIDIOC_QBUF failed for buffer {idx}: {}",
+                io::Error::last_os_error()
+            ));
+        }
+
+        Ok(copied)
+    }
+
+    /// Capture one frame and write RGB24 pixels (mirrored horizontally for natural hand control)
+    /// into `rgb_out` (resized to `width * height * 3`).
+    pub fn read_rgb_frame(
+        &mut self,
+        rgb_out: &mut Vec<u8>,
+        timeout_ms: i32,
+    ) -> Result<bool, String> {
+        let mut raw = Vec::new();
+        if !self.read_raw_frame(&mut raw, timeout_ms)? {
+            return Ok(false);
+        }
+        decode_raw_to_rgb_mirrored(
+            self.pixelformat,
+            &raw,
+            self.width as usize,
+            self.height as usize,
+            self.stride as usize,
+            rgb_out,
+        );
+        Ok(true)
+    }
+}
+
+/// Convert raw NV12 or YUYV bytes into horizontally mirrored RGB24 pixels.
+pub fn decode_raw_to_rgb_mirrored(
+    pixelformat: u32,
+    raw: &[u8],
+    w: usize,
+    h: usize,
+    stride: usize,
+    rgb_out: &mut Vec<u8>,
+) {
+    let Some((_, len)) =
+        layout(pixelformat, w, h, stride).filter(|(needed, _)| raw.len() >= *needed)
+    else {
+        rgb_out.clear();
+        return;
+    };
+    rgb_out.resize(len, 0);
+    match pixelformat {
+        FOURCC_NV12 => nv12_to_rgb_mirrored(raw, w, h, stride, rgb_out),
+        FOURCC_YUYV => yuyv_to_rgb_mirrored(raw, w, h, stride, rgb_out),
+        _ => {}
     }
 }
 
@@ -417,11 +543,6 @@ impl Drop for V4l2Camera {
             let mut buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
             let _ = unsafe { libc::ioctl(self.file.as_raw_fd(), VIDIOC_STREAMOFF, &mut buf_type) };
             self.streaming = false;
-        }
-        for b in &self.bufs {
-            unsafe {
-                libc::munmap(b.ptr as *mut libc::c_void, b.len);
-            }
         }
         self.bufs.clear();
     }
@@ -435,22 +556,26 @@ fn yuv_to_rgb(y: i32, u: i32, v: i32) -> [u8; 3] {
     let r = (298 * c + 409 * e + 128) >> 8;
     let g = (298 * c - 100 * d - 208 * e + 128) >> 8;
     let b = (298 * c + 516 * d + 128) >> 8;
-    [r.clamp(0, 255) as u8, g.clamp(0, 255) as u8, b.clamp(0, 255) as u8]
+    [
+        r.clamp(0, 255) as u8,
+        g.clamp(0, 255) as u8,
+        b.clamp(0, 255) as u8,
+    ]
 }
 
 pub fn nv12_to_rgb_mirrored(nv12: &[u8], w: usize, h: usize, stride: usize, out: &mut [u8]) {
-    let y_plane_len = stride * h;
-    if nv12.len() < y_plane_len + stride * (h / 2) || out.len() < w * h * 3 {
+    if !layout(FOURCC_NV12, w, h, stride).is_some_and(|(n, m)| nv12.len() >= n && out.len() >= m) {
         return;
     }
+    let y_plane_len = stride * h;
     let uv_plane = &nv12[y_plane_len..];
     for row in 0..h {
         let y_row = &nv12[row * stride..row * stride + w];
-        let uv_row = &uv_plane[(row / 2) * stride..(row / 2) * stride + w];
+        let uv_row = &uv_plane[(row / 2) * stride..];
         let dst_row = &mut out[row * w * 3..(row + 1) * w * 3];
         for col in 0..w {
             let y = y_row[col] as i32;
-            let uv_idx = (col & !1).min(w.saturating_sub(2));
+            let uv_idx = col & !1;
             let u = uv_row[uv_idx] as i32;
             let v = uv_row[uv_idx + 1] as i32;
             let rgb = yuv_to_rgb(y, u, v);
@@ -463,15 +588,14 @@ pub fn nv12_to_rgb_mirrored(nv12: &[u8], w: usize, h: usize, stride: usize, out:
 }
 
 pub fn yuyv_to_rgb_mirrored(yuyv: &[u8], w: usize, h: usize, stride: usize, out: &mut [u8]) {
-    let row_bytes = stride.max(w * 2);
-    if yuyv.len() < row_bytes * h || out.len() < w * h * 3 {
+    if !layout(FOURCC_YUYV, w, h, stride).is_some_and(|(n, m)| yuyv.len() >= n && out.len() >= m) {
         return;
     }
     for row in 0..h {
-        let src = &yuyv[row * row_bytes..];
+        let src = &yuyv[row * stride..];
         let dst_row = &mut out[row * w * 3..(row + 1) * w * 3];
         let mut col = 0;
-        while col + 1 < w {
+        while col < w {
             let i = col * 2;
             let y0 = src[i] as i32;
             let u = src[i + 1] as i32;
@@ -480,9 +604,11 @@ pub fn yuyv_to_rgb_mirrored(yuyv: &[u8], w: usize, h: usize, stride: usize, out:
             let rgb0 = yuv_to_rgb(y0, u, v);
             let rgb1 = yuv_to_rgb(y1, u, v);
             let d0 = (w - 1 - col) * 3;
-            let d1 = (w - 2 - col) * 3;
+
             dst_row[d0..d0 + 3].copy_from_slice(&rgb0);
-            dst_row[d1..d1 + 3].copy_from_slice(&rgb1);
+            if col + 1 < w {
+                dst_row[d0 - 3..d0].copy_from_slice(&rgb1);
+            }
             col += 2;
         }
     }
@@ -506,6 +632,55 @@ mod tests {
         nv12_to_rgb_mirrored(&nv12, w, h, w, &mut rgb);
         let tr = 3 * 3;
         assert!(rgb[tr] > 240 && rgb[tr + 1] > 240 && rgb[tr + 2] > 240);
+    }
+
+    #[test]
+    fn padded_pairs_and_truncated_frames() {
+        let mut rgb = vec![1; 42];
+        decode_raw_to_rgb_mirrored(
+            FOURCC_NV12,
+            &[235, 0, 16, 0, 235, 0, 128, 128, 128, 128],
+            1,
+            3,
+            2,
+            &mut rgb,
+        );
+        assert_eq!(rgb, [255, 255, 255, 0, 0, 0, 255, 255, 255]);
+        decode_raw_to_rgb_mirrored(
+            FOURCC_YUYV,
+            &[235, 128, 16, 128, 100, 128, 0, 128],
+            3,
+            1,
+            8,
+            &mut rgb,
+        );
+        assert_eq!(rgb, [98, 98, 98, 0, 0, 0, 255, 255, 255]);
+        for (fmt, w, h, stride) in [
+            (FOURCC_NV12, 1, 3, 1),
+            (FOURCC_NV12, 4, 3, 4),
+            (FOURCC_YUYV, 3, 1, 6),
+            (0, 1, 1, 2),
+            (FOURCC_NV12, usize::MAX, 2, usize::MAX),
+            (FOURCC_YUYV, 2, usize::MAX, 4),
+        ] {
+            decode_raw_to_rgb_mirrored(fmt, &[128; 8], w, h, stride, &mut rgb);
+            assert!(rgb.is_empty());
+        }
+    }
+
+    #[test]
+    fn retries_only_busy() {
+        let mut calls = 0;
+        let err = retry_busy::<()>(|| {
+            calls += 1;
+            Err(io::Error::from_raw_os_error(if calls == 1 {
+                libc::EBUSY
+            } else {
+                libc::EINVAL
+            }))
+        })
+        .unwrap_err();
+        assert_eq!((calls, err.raw_os_error()), (2, Some(libc::EINVAL)));
     }
 
     #[test]

@@ -8,6 +8,7 @@ use holos::daemon::run_daemon;
 use holos::drivers::{
     discover_all, execute_any_glasses_command, query_any_glasses_state, supported_catalog,
 };
+use holos::firmware::{self, FirmwareSupport};
 use holos::hands::{HandsMode, default_models_dir, models_ready, setup_models, v4l2};
 use holos::probe::{ProbeOptions, default_probe_port, run_probe};
 use holos::profiles::{ProfileStore, apply_profile, capture_live_profile, slugify_profile_id};
@@ -92,6 +93,11 @@ enum Commands {
     Profile {
         #[command(subcommand)]
         action: ProfileCmd,
+    },
+    /// Guided official-OTA firmware checker, safety preflight, maintenance mode, and verification
+    Firmware {
+        #[command(subcommand)]
+        action: FirmwareCmd,
     },
     /// Launch a 3D/2.5D Holofact via `holofact-view`
     View {
@@ -242,6 +248,83 @@ enum ProfileCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum FirmwareCmd {
+    /// Inspect connected glasses firmware inventory, support tier, and maintenance state
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explicitly query official vendor OTA metadata and compare installed vs target versions
+    Check {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run automated Linux / Asahi safety pre-flight checks before an official firmware update
+    Preflight {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enter exclusive cross-process firmware maintenance mode (quiesces holosd & holds sleep inhibit)
+    Prepare {
+        /// Acknowledge destructive v1.8.1-only recovery and potential Linux/audio regressions
+        #[arg(long)]
+        acknowledge_risk: bool,
+        /// Prepare for official recovery portal instead of normal upgrade
+        #[arg(long)]
+        recovery: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open the allowlisted official vendor WebHID portal in an isolated native browser on eDP
+    Open {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        recovery: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run strictly read-only post-upgrade verification (USB, Ethernet, IMU 52998, RPC 52999, audio)
+    Verify {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        standalone: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Release firmware maintenance mode after verification and resume normal Holos operation
+    Finish {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel a firmware maintenance session (requires --force after vendor browser handoff)
+    Cancel {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Play a gentle low-volume left/right stereo chime on the XREAL audio sink
+    AudioTest {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Internal long-lived lock holder wrapped in systemd-inhibit
+    #[command(name = "_guard", hide = true)]
+    Guard {
+        #[arg(long)]
+        session: String,
+    },
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -278,6 +361,7 @@ async fn main() -> ExitCode {
         Commands::Hands { action } => cmd_hands(action, &mut cfg, &cfg_path, &sock_path).await,
         Commands::Drivers { action } => cmd_drivers(action, cfg.daemon.imu_port),
         Commands::Profile { action } => cmd_profile(action, &mut cfg, &cfg_path, &sock_path).await,
+        Commands::Firmware { action } => cmd_firmware(action, &sock_path).await,
         Commands::View { args } => cmd_view(&args).await,
         Commands::Probe {
             duration,
@@ -285,16 +369,19 @@ async fn main() -> ExitCode {
             port,
             sniff_control,
             raw_dump,
-        } => {
-            run_probe(ProbeOptions {
-                duration_secs: duration,
-                host,
-                port,
-                sniff_control,
-                raw_dump,
-            })
-            .await
-        }
+        } => match firmware::maintenance::assert_hardware_access_allowed() {
+            Err(e) => Err(e),
+            Ok(()) => {
+                run_probe(ProbeOptions {
+                    duration_secs: duration,
+                    host,
+                    port,
+                    sniff_control,
+                    raw_dump,
+                })
+                .await
+            }
+        },
     };
 
     match res {
@@ -562,6 +649,7 @@ async fn cmd_hands(
                 cfg.save(cfg_path)?;
             }
             let payload = serde_json::json!({
+                "saved": save,
                 "cmd": "hands_set",
                 "enabled": true,
                 "mode": parsed_mode,
@@ -587,6 +675,7 @@ async fn cmd_hands(
                 cfg.save(cfg_path)?;
             }
             let payload = serde_json::json!({
+                "saved": save,
                 "cmd": "hands_set",
                 "enabled": false,
             });
@@ -634,6 +723,7 @@ async fn cmd_hands(
                 cfg.save(cfg_path)?;
             }
             let payload = serde_json::json!({
+                "saved": save,
                 "cmd": "hands_set",
                 "mode": parsed,
             });
@@ -938,11 +1028,16 @@ impl Drop for CtrlLock {
     }
 }
 
-fn acquire_ctrl_lock() -> CtrlLock {
-    open_ctrl_lock(libc::LOCK_EX).unwrap_or(CtrlLock(None))
+fn acquire_ctrl_lock() -> Result<CtrlLock, String> {
+    firmware::maintenance::assert_hardware_access_allowed()?;
+    open_ctrl_lock(libc::LOCK_EX)
+        .ok_or_else(|| "Could not acquire exclusive glasses control lock".to_string())
 }
 
 fn try_ctrl_lock(wait: std::time::Duration) -> Option<CtrlLock> {
+    if firmware::maintenance::is_maintenance_active() {
+        return None;
+    }
     let deadline = std::time::Instant::now() + wait;
     loop {
         if let Some(l) = open_ctrl_lock(libc::LOCK_EX | libc::LOCK_NB) {
@@ -963,19 +1058,17 @@ fn open_ctrl_lock(op: libc::c_int) -> Option<CtrlLock> {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let path = dir.join("holos-ctrl.lock");
-    if let Ok(file) = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
         .open(path)
-    {
-        let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
-        if rc != 0 {
-            return None;
-        }
-        return Some(CtrlLock(Some(file)));
+        .ok()?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
+    if rc != 0 {
+        return None;
     }
-    Some(CtrlLock(None))
+    Some(CtrlLock(Some(file)))
 }
 
 fn parse_bool_arg(val: &str) -> Result<bool, String> {
@@ -993,7 +1086,7 @@ async fn cmd_glasses(
 ) -> Result<(), String> {
     match action {
         GlassesCmd::Status { human, pretty } => {
-            let _lock = acquire_ctrl_lock();
+            let _lock = acquire_ctrl_lock()?;
             let state = query_any_glasses_state().await;
             if human {
                 print_human_glasses(&state);
@@ -1021,7 +1114,7 @@ async fn cmd_glasses(
                         .into(),
                 );
             }
-            let _lock = acquire_ctrl_lock();
+            let _lock = acquire_ctrl_lock()?;
             let key = setting.trim().to_ascii_lowercase();
             let cmd = match key.as_str() {
                 "brightness" => {
@@ -1231,7 +1324,7 @@ async fn cmd_glasses(
                         .into(),
                 );
             }
-            let lock = acquire_ctrl_lock();
+            let lock = acquire_ctrl_lock()?;
             let _ = execute_when_ready(GlassesCommand::Recenter).await;
             drop(lock);
             let daemon_ok = try_notify_daemon(sock_path, "recenter").await;
@@ -1337,6 +1430,7 @@ async fn cmd_profile(
             if slug.is_empty() {
                 return Err("profile name must contain at least one letter or digit".into());
             }
+            let _lock = acquire_ctrl_lock()?;
             let live_glasses = query_any_glasses_state().await;
             let live_opt = live_glasses.connected.then_some(&live_glasses);
             let profile = capture_live_profile(name, description, cfg, live_opt).await;
@@ -1353,6 +1447,7 @@ async fn cmd_profile(
             Ok(())
         }
         ProfileCmd::Apply { id } => {
+            let _lock = acquire_ctrl_lock()?;
             let resolved_id = if store.profiles.contains_key(&id) {
                 id
             } else {
@@ -1397,6 +1492,344 @@ async fn cmd_profile(
                 "deleted": id,
             });
             println!("{out}");
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_firmware(action: FirmwareCmd, sock_path: &PathBuf) -> Result<(), String> {
+    match action {
+        FirmwareCmd::Guard { session } => firmware::maintenance::run_guard(&session).await,
+        FirmwareCmd::Status { json } => {
+            let report = firmware::collect_status().await;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!(
+                    "Device      : {} ({}:{})",
+                    report.product_name.as_deref().unwrap_or("Not connected"),
+                    report.vendor_id.as_deref().unwrap_or("----"),
+                    report.product_id.as_deref().unwrap_or("----"),
+                );
+                println!(
+                    "Installed   : SW {} | System {} | DSP {}",
+                    report.installed.sw_version.as_deref().unwrap_or("?"),
+                    report.installed.system_version.as_deref().unwrap_or("?"),
+                    report.installed.dsp_version.as_deref().unwrap_or("?"),
+                );
+                println!("Support     : {}", report.support.provider_id());
+                if let Some(ref m) = report.maintenance {
+                    println!(
+                        "Maintenance : ACTIVE (phase={}, session={})",
+                        m.phase,
+                        m.session_id.as_deref().unwrap_or("?")
+                    );
+                }
+            }
+            Ok(())
+        }
+        FirmwareCmd::Check { json } => {
+            let report = firmware::check_updates().await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!(
+                    "Firmware    : {} -> {} ({})",
+                    report.installed_label.as_deref().unwrap_or("?"),
+                    report.target_label.as_deref().unwrap_or("?"),
+                    if report.update_available {
+                        "update available"
+                    } else {
+                        "up to date"
+                    }
+                );
+                for c in &report.components {
+                    println!(
+                        "  - {:16}: {} -> {} [{:?}]",
+                        c.label,
+                        c.installed.as_deref().unwrap_or("?"),
+                        c.target.as_deref().unwrap_or("?"),
+                        c.status
+                    );
+                }
+                if let Some(ref rec) = report.recovery {
+                    println!("Recovery    : {}", rec.notice);
+                }
+                println!("Official URL: {}", report.official_url);
+            }
+            Ok(())
+        }
+        FirmwareCmd::Preflight { json } => {
+            let status = firmware::collect_status().await;
+            let report = firmware::preflight::run_preflight(&status, sock_path).await;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!("Preflight   : {} (ready={})", report.phase, report.ready);
+                for c in &report.checks {
+                    let badge = match c.result {
+                        firmware::CheckResult::Pass => "PASS",
+                        firmware::CheckResult::Warn => "WARN",
+                        firmware::CheckResult::Fail => "FAIL",
+                    };
+                    println!("  [{badge}] {}: {}", c.title, c.message);
+                    if let Some(ref rem) = c.remediation {
+                        println!("         -> {rem}");
+                    }
+                }
+            }
+            Ok(())
+        }
+        FirmwareCmd::Prepare {
+            acknowledge_risk,
+            recovery,
+            json,
+        } => {
+            if !acknowledge_risk {
+                return Err(
+                    "Refusing to enter firmware maintenance without --acknowledge-risk (official recovery flashes v1.8.1 and erases user data; v1.9.1 cannot be restored).".into(),
+                );
+            }
+            if let Some(existing) = firmware::maintenance::active_maintenance_status() {
+                return Err(format!(
+                    "Firmware maintenance session '{}' is already active (phase: {}).",
+                    existing.session_id.as_deref().unwrap_or("?"),
+                    existing.phase
+                ));
+            }
+
+            let status = firmware::collect_status().await;
+            let preflight = firmware::preflight::run_preflight(&status, sock_path).await;
+            if !preflight.ready {
+                let blockers: Vec<String> = preflight
+                    .checks
+                    .iter()
+                    .filter(|c| c.is_blocking_failure())
+                    .map(|c| format!("{}: {}", c.title, c.message))
+                    .collect();
+                return Err(format!(
+                    "Pre-flight safety checks failed: {}",
+                    blockers.join(" | ")
+                ));
+            }
+
+            let FirmwareSupport::GuidedWebHid { spec, .. } = &status.support else {
+                return Err("Attached device is not eligible for guided firmware maintenance.".into());
+            };
+
+            // Best-effort read of expected target versions before quiescing (non-fatal if offline in recovery mode).
+            let expected_versions = match firmware::xreal::fetch_and_compare(
+                spec,
+                &status.installed,
+                status.bootloader_detected,
+            )
+            .await
+            {
+                Ok(chk) => {
+                    if recovery {
+                        chk.recovery.map(|r| r.versions)
+                    } else {
+                        Some(chk.target)
+                    }
+                }
+                Err(_) if recovery => None,
+                Err(e) => {
+                    return Err(format!(
+                        "Could not fetch official target firmware manifest before preparation: {e}"
+                    ));
+                }
+            };
+
+            // Read raw serial only for redacted snapshot (never stored verbatim).
+            let raw_serial = if !status.bootloader_detected {
+                GlassesControlClient::connect_discovered()
+                    .await
+                    .ok()
+                    .and_then(|_| None::<String>)
+            } else {
+                None
+            };
+
+            let mut session = firmware::maintenance::build_session(
+                spec,
+                status.usb_path.clone().unwrap_or_else(|| "unknown".into()),
+                status
+                    .product_id
+                    .clone()
+                    .unwrap_or_else(|| spec.runtime_pid.clone()),
+                status.hw_version.clone(),
+                raw_serial.as_deref(),
+                status.installed.clone(),
+                expected_versions,
+                status.audio_protocol.clone(),
+                recovery || status.bootloader_detected,
+            );
+            session.serial_redacted = status.serial_redacted.clone();
+
+            // 1. Spawn supervised systemd-inhibit + exclusive flock guard.
+            let (inhibitor_pid, guard_pid) =
+                firmware::maintenance::spawn_supervised_guard(&session.session_id)?;
+            session.inhibitor_pid = Some(inhibitor_pid);
+            session.guard_pid = Some(guard_pid);
+
+            // 2. Atomically publish maintenance marker so CLI / profiles / holos-display block immediately.
+            if let Err(e) = firmware::maintenance::save_session(&session) {
+                firmware::maintenance::stop_supervised_guard(&session);
+                return Err(e);
+            }
+
+            // 3. Instruct holosd to drain TCP/HID sessions + stop parallax and wait for real completion ACK.
+            if let Err(e) = firmware::maintenance::acquire_daemon_maintenance(sock_path, &session).await {
+                firmware::maintenance::stop_supervised_guard(&session);
+                firmware::maintenance::remove_session_files();
+                return Err(format!("Failed to quiesce holosd: {e}"));
+            }
+
+            session.phase = firmware::maintenance::MaintenancePhase::Quiesced;
+            session.updated_at_ms = holos::ipc::now_unix_ms();
+            firmware::maintenance::save_session(&session)?;
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&session).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!(
+                    "Maintenance session {} is QUIESCED (sleep/idle inhibited, holosd paused).",
+                    session.session_id
+                );
+                println!("Next: holos firmware open --session {}", session.session_id);
+            }
+            Ok(())
+        }
+        FirmwareCmd::Open {
+            session,
+            recovery,
+            json,
+        } => {
+            let mut sess = firmware::maintenance::load_session().ok_or_else(|| {
+                "No active firmware maintenance session. Run `holos firmware prepare --acknowledge-risk` first.".to_string()
+            })?;
+            if let Some(req) = session.as_deref() {
+                if sess.session_id != req {
+                    return Err(format!(
+                        "Session mismatch: active session is '{}', not '{req}'",
+                        sess.session_id
+                    ));
+                }
+            }
+            let url = if recovery || sess.recovery_mode {
+                sess.recovery_url.clone()
+            } else {
+                sess.updater_url.clone()
+            };
+            let report = firmware::preflight::open_vendor_updater(&mut sess, &url).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!("{}", report.message);
+            }
+            Ok(())
+        }
+        FirmwareCmd::Verify {
+            session,
+            standalone,
+            json,
+        } => {
+            let mut active_sess = if standalone {
+                None
+            } else {
+                let s = firmware::maintenance::load_session().ok_or_else(|| {
+                    "No active firmware maintenance session (pass --standalone for a read-only check outside maintenance).".to_string()
+                })?;
+                if let Some(req) = session.as_deref() {
+                    if s.session_id != req {
+                        return Err(format!(
+                            "Session mismatch: active session is '{}', not '{req}'",
+                            s.session_id
+                        ));
+                    }
+                }
+                Some(s)
+            };
+
+            let report = firmware::verify::run_verification(active_sess.as_mut()).await;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!("Verification: {:?} — {}", report.outcome, report.summary);
+                for c in &report.checks {
+                    println!("  [{:?}] {}: {}", c.result, c.title, c.message);
+                }
+            }
+            Ok(())
+        }
+        FirmwareCmd::Finish {
+            session,
+            force,
+            json,
+        } => {
+            let released =
+                firmware::maintenance::release_session(sock_path, session.as_deref(), force)
+                    .await?;
+            let out = serde_json::json!({
+                "ok": true,
+                "action": "finish",
+                "session_id": released.session_id,
+            });
+            if json {
+                println!("{out}");
+            } else {
+                println!(
+                    "Released firmware maintenance session {} and resumed Holos.",
+                    released.session_id
+                );
+            }
+            Ok(())
+        }
+        FirmwareCmd::Cancel {
+            session,
+            force,
+            json,
+        } => {
+            let released =
+                firmware::maintenance::release_session(sock_path, session.as_deref(), force)
+                    .await?;
+            let out = serde_json::json!({
+                "ok": true,
+                "action": "cancel",
+                "session_id": released.session_id,
+            });
+            if json {
+                println!("{out}");
+            } else {
+                println!("Canceled firmware maintenance session {}.", released.session_id);
+            }
+            Ok(())
+        }
+        FirmwareCmd::AudioTest { json } => {
+            let msg = firmware::verify::play_low_volume_audio_test().await?;
+            if json {
+                println!("{}", serde_json::json!({ "ok": true, "message": msg }));
+            } else {
+                println!("{msg}");
+            }
             Ok(())
         }
     }

@@ -72,6 +72,25 @@ holofact_active() {
   [[ -n $hpid && $hpid =~ ^[0-9]+$ ]] && kill -0 "$hpid" 2>/dev/null
 }
 
+firmware_maintenance_active() {
+  local mf="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/holos/firmware-maintenance.json"
+  [[ -f $mf ]] || return 1
+  local blocked gpid phase
+  blocked=$(jq -r '.hardware_access_blocked // false' "$mf" 2>/dev/null || echo false)
+  [[ $blocked == true ]] || return 1
+  gpid=$(jq -r '.guard_pid // empty' "$mf" 2>/dev/null || true)
+  if [[ -n $gpid && $gpid =~ ^[0-9]+$ ]] && kill -0 "$gpid" 2>/dev/null; then
+    return 0
+  fi
+  phase=$(jq -r '.phase // ""' "$mf" 2>/dev/null || true)
+  case "$phase" in
+    quiesced|vendor_updater_open|awaiting_reconnect|verifying|degraded|recovery_needed|outcome_unknown)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
 sense_status() {
   if command -v holos >/dev/null 2>&1; then
     timeout 0.5 holos status 2>/dev/null || true
@@ -84,13 +103,14 @@ status() {
   local g s
   g=$(glasses_json)
   s=$(sense_status)
-  local laptop mirror auto worn worn_source locked usb
+  local laptop mirror auto worn worn_source locked usb maint
   local brand hands_enabled hands_active hands_mode hands_models
   laptop=$([[ $(toggle_state internal-monitor-disable) == on ]] && echo off || echo on)
   mirror=$(toggle_state internal-monitor-mirror)
   auto=$(auto_enabled && echo on || echo off)
   locked=$(session_locked && echo true || echo false)
   usb=$(usb_glasses_present && echo true || echo false)
+  maint=$(firmware_maintenance_active && echo true || echo false)
   brand=""
   hands_enabled=false
   hands_active=false
@@ -111,17 +131,17 @@ status() {
   if [[ -z $g ]]; then
     jq -nc --arg laptop "$laptop" --arg mirror "$mirror" --arg auto "$auto" \
       --arg worn "$worn" --arg wornSource "$worn_source" --arg brand "$brand" \
-      --argjson locked "$locked" --argjson usb "$usb" \
+      --argjson locked "$locked" --argjson usb "$usb" --argjson maintenance "$maint" \
       --argjson handsEnabled "$hands_enabled" --argjson handsActive "$hands_active" \
       --arg handsMode "$hands_mode" --argjson handsModelsReady "$hands_models" \
-      '{connected:false, laptop:$laptop, mirror:$mirror, auto:$auto, worn:$worn, wornSource:$wornSource, brand:$brand, locked:$locked, usb:$usb, handsEnabled:$handsEnabled, handsActive:$handsActive, handsMode:$handsMode, handsModelsReady:$handsModelsReady}'
+      '{connected:false, laptop:$laptop, mirror:$mirror, auto:$auto, worn:$worn, wornSource:$wornSource, brand:$brand, locked:$locked, usb:$usb, maintenance:$maintenance, handsEnabled:$handsEnabled, handsActive:$handsActive, handsMode:$handsMode, handsModelsReady:$handsModelsReady}'
     return
   fi
   local w h
   w=$(jq -r .width <<<"$g"); h=$(jq -r .height <<<"$g")
   jq -c --arg aspect "$(aspect_of "$w" "$h")" --arg laptop "$laptop" --arg mirror "$mirror" --arg auto "$auto" \
     --arg ratePref "$(rate_pref)" --arg worn "$worn" --arg wornSource "$worn_source" --arg brand "$brand" \
-    --argjson locked "$locked" --argjson usb "$usb" \
+    --argjson locked "$locked" --argjson usb "$usb" --argjson maintenance "$maint" \
     --argjson handsEnabled "$hands_enabled" --argjson handsActive "$hands_active" \
     --arg handsMode "$hands_mode" --argjson handsModelsReady "$hands_models" '
     "\(.width)x\(.height)@" as $p | {
@@ -129,7 +149,7 @@ status() {
       width, height, refresh: (.refreshRate | round), scale,
       logical: "\((.width / .scale) | round)x\((.height / .scale) | round)",
       modes: .availableModes, aspect: $aspect, laptop: $laptop, mirror: $mirror, auto: $auto,
-      ratePref: $ratePref, worn: $worn, wornSource: $wornSource, locked: $locked, usb: $usb,
+      ratePref: $ratePref, worn: $worn, wornSource: $wornSource, locked: $locked, usb: $usb, maintenance: $maintenance,
       handsEnabled: $handsEnabled, handsActive: $handsActive, handsMode: $handsMode, handsModelsReady: $handsModelsReady,
       rates: ([.availableModes[] | select(startswith($p)) | ltrimstr($p) | rtrimstr("Hz") | tonumber | round] | unique | reverse),
       allRates: ([.availableModes[] | capture("@(?<r>[0-9.]+)Hz").r | tonumber | round] | unique | reverse)
@@ -147,8 +167,9 @@ case "${1:-status}" in
   status) status ;;
 
   connected)
-    # Never alter display power or steal focus while locked (Asahi apple-dcp re-asserts HPD on DPMS wake)
-    # or while holofact-view is orchestrating a 3D SBS DisplayPort mode transition.
+    # Never alter display power or steal focus while locked (Asahi apple-dcp re-asserts HPD on DPMS wake),
+    # during firmware maintenance, or while holofact-view is orchestrating a 3D SBS transition.
+    firmware_maintenance_active && exit 0
     session_locked && exit 0
     holofact_active && exit 0
     g=$(glasses_json)
@@ -157,7 +178,9 @@ case "${1:-status}" in
     worn_now=""
     [[ -n $s ]] && worn_now=$(jq -r '.worn.state // ""' <<<"$s" 2>/dev/null || true)
     msg="$(jq -r '"\(.width)x\(.height) @ \(.refreshRate | round) Hz"' <<<"$g")"
-    if auto_enabled && [[ $(toggle_state internal-monitor-mirror) == off ]] && [[ $worn_now != not_worn ]]; then
+    # Only auto-disable the laptop screen when holosd explicitly confirms glasses are worn (or unknown
+    # while daemon is alive), NEVER when holosd is offline.
+    if auto_enabled && [[ $(toggle_state internal-monitor-mirror) == off ]] && [[ -n $s ]] && [[ $worn_now != not_worn ]]; then
       omarchy-hyprland-monitor-internal off >/dev/null 2>&1 || true
       msg="$msg · laptop screen off"
     fi
@@ -169,6 +192,8 @@ case "${1:-status}" in
     ;;
 
   disconnected)
+    # Suppress hotplug display toggles during firmware maintenance.
+    firmware_maintenance_active && exit 0
     # On Asahi apple-dcp, DPMS sleep while locked drops DisplayPort HPD while USB glasses stay plugged in.
     # Only run recovery when unlocked or on a real physical USB unplug.
     if session_locked && usb_glasses_present; then
@@ -181,14 +206,20 @@ case "${1:-status}" in
     ;;
 
   laptop)
+    if firmware_maintenance_active && [[ "${2:-toggle}" != "on" ]]; then
+      echo "Refusing to turn off laptop display during firmware maintenance" >&2
+      exit 1
+    fi
     omarchy-hyprland-monitor-internal "${2:-toggle}"
     ;;
 
   mirror)
+    firmware_maintenance_active && { echo "Display mutations paused during firmware maintenance" >&2; exit 1; }
     omarchy-hyprland-monitor-internal-mirror "${2:-toggle}"
     ;;
 
   scale)
+    firmware_maintenance_active && { echo "Display mutations paused during firmware maintenance" >&2; exit 1; }
     s="${2:-}"
     [[ $s =~ ^(1|1\.25|1\.333|1\.5|1\.6|2)$ ]] || { echo "scale must be 1, 1.25, 1.333, 1.5, 1.6 or 2" >&2; exit 1; }
     echo "$s" >"$STATE/scale"
@@ -210,6 +241,7 @@ case "${1:-status}" in
     ;;
 
   rate)
+    firmware_maintenance_active && { echo "Display mutations paused during firmware maintenance" >&2; exit 1; }
     r="${2:-max}"
     [[ $r == max || $r =~ ^[0-9]{2,3}$ ]] || { echo "rate must be max or a number of Hz" >&2; exit 1; }
     echo "$r" >"$STATE/rate"
@@ -217,6 +249,7 @@ case "${1:-status}" in
     ;;
 
   reapply)
+    firmware_maintenance_active && exit 0
     [[ ${2:-} != --force ]] && holofact_active && exit 0
     g=$(glasses_json)
     [[ -z $g ]] && exit 0

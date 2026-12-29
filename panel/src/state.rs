@@ -7,9 +7,13 @@ use std::time::{Duration, Instant};
 
 use rune::{LiveRegion, TextEdit, Tx};
 
-use crate::model::{Config, DeviceCapabilities, Display, Glasses, Hands, Live, Mode, Profiles, Sensitivity, on_off};
+use crate::model::{
+    Config, DeviceCapabilities, Display, FirmwareCheck, FirmwarePreflight, FirmwareStatus,
+    FirmwareVerify, Glasses, Hands, Live, Mode, Profiles, Sensitivity, on_off,
+};
 use crate::system::{
-    Answer, Command, DISPLAY, First, GLIDE, HIDDEN_HZ, HOLOS, MOVING_HZ, QUIET_HZ, REPLUG, Source, System,
+    Answer, Command, DISPLAY, FirmwareJob, FirmwareReply, First, GLIDE, HIDDEN_HZ, HOLOS,
+    MOVING_HZ, QUIET_HZ, REPLUG, Source, System,
 };
 use crate::theme::{Look, Palette};
 
@@ -106,6 +110,17 @@ pub struct State {
     pub deleting: Option<String>,
     /// The models that find hands in a picture are being fetched.
     pub downloading: bool,
+    /// Guided official-OTA firmware state (strictly read-only + orchestrated handoff).
+    pub fw_status: Option<FirmwareStatus>,
+    pub fw_check: Option<FirmwareCheck>,
+    pub fw_preflight: Option<FirmwarePreflight>,
+    pub fw_verify: Option<FirmwareVerify>,
+    pub fw_open: bool,
+    pub fw_busy: Option<&'static str>,
+    pub fw_error: Option<String>,
+    pub fw_ack_risk: bool,
+    pub fw_show_builds: bool,
+    pub fw_audio_ok: Option<bool>,
     pub out: Out,
     asked: Asked,
     hidden: bool,
@@ -128,6 +143,16 @@ impl State {
             note: TextEdit::new(""),
             deleting: None,
             downloading: false,
+            fw_status: None,
+            fw_check: None,
+            fw_preflight: None,
+            fw_verify: None,
+            fw_open: false,
+            fw_busy: None,
+            fw_error: None,
+            fw_ack_risk: false,
+            fw_show_builds: false,
+            fw_audio_ok: None,
             out,
             asked: Asked::default(),
             hidden: false,
@@ -151,6 +176,13 @@ impl State {
             Answer::Display(d) => put(&mut self.display, d),
             Answer::Config(c) => put(&mut self.config, c),
             Answer::Profiles(p) => put(&mut self.profiles, p),
+            Answer::Firmware(f) => {
+                let changed = put(&mut self.fw_status, f);
+                if self.in_maintenance() {
+                    self.fw_open = true;
+                }
+                changed
+            }
         }
     }
 
@@ -159,18 +191,25 @@ impl State {
         fn shown(live: &Option<Live>) -> impl PartialEq + '_ {
             live.as_ref().map(|l| {
                 let device = l.device.as_ref().map(|d| (&d.product, &d.brand, &d.transport, &d.capabilities));
-                let hands = l.hands.as_ref().map(|h| (h.enabled, &h.mode, h.active, h.error.is_some()));
-                (l.connected, &l.worn.state, device, hands)
+                let hands = l.hands.as_ref().map(|h| (h.enabled, &h.mode, h.active, h.sleeping, h.error.is_some()));
+                let maint = l.maintenance.as_ref().map(|m| (m.active, &m.phase, &m.session_id));
+                (l.connected, &l.worn.state, device, hands, maint)
             })
         }
-        let before = (self.camera_on(), self.hands_mode());
+        let before = (self.camera_on(), self.hands_mode(), self.in_maintenance());
         let changed = match self.tab {
             Tab::Sensors | Tab::Hands => self.live != live,
             _ => shown(&self.live) != shown(&live),
         };
+        if live.is_none() {
+            self.asked = Asked::default();
+        }
         self.live = live;
+        if self.in_maintenance() {
+            self.fw_open = true;
+        }
         self.asked.settle(self.live.as_ref().and_then(|l| l.hands.as_ref()));
-        (changed || before != (self.camera_on(), self.hands_mode())) && !self.hidden
+        (changed || before != (self.camera_on(), self.hands_mode(), self.in_maintenance())) && !self.hidden
     }
 
     pub fn set_palette(&mut self, palette: Palette, tx: &mut Tx) -> bool {
@@ -206,6 +245,17 @@ impl State {
         if over {
             self.toast = None;
         }
+        // An offline or stopped camera may never send another frame.
+        if let Some(since) = self.asked.since {
+            if self.asked.camera.is_none() && self.asked.mode.is_none() {
+                self.asked.since = None;
+            } else if let Some(left) = Asked::PATIENCE.checked_sub(since.elapsed()) {
+                tx.wake_at(tx.clock() + left.as_secs_f64());
+            } else {
+                self.asked = Asked::default();
+                return true;
+            }
+        }
         over
     }
 
@@ -216,6 +266,7 @@ impl State {
             (self.display.is_none(), Source::Display),
             (self.config.is_none(), Source::Config),
             (self.profiles.is_none(), Source::Profiles),
+            (self.fw_status.is_none(), Source::Firmware),
         ];
         system.read(&missing.into_iter().filter(|(is, _)| *is).map(|(_, source)| source).collect::<Vec<_>>());
         // Pressed before the first frame was through: hardly possible, but then it counts.
@@ -244,6 +295,24 @@ impl State {
 
     // What to know.
 
+    pub fn in_maintenance(&self) -> bool {
+        self.live.as_ref().and_then(|l| l.maintenance.as_ref()).is_some_and(|m| m.active)
+            || self.fw_status.as_ref().and_then(|f| f.maintenance.as_ref()).is_some_and(|m| m.active)
+    }
+    pub fn maintenance_phase(&self) -> Option<&str> {
+        self.fw_status
+            .as_ref()
+            .and_then(|f| f.session.as_ref().map(|s| s.phase.as_str()))
+            .or_else(|| self.fw_status.as_ref().and_then(|f| f.maintenance.as_ref().map(|m| m.phase.as_str())))
+            .or_else(|| self.live.as_ref().and_then(|l| l.maintenance.as_ref().map(|m| m.phase.as_str())))
+    }
+    pub fn active_fw_session_id(&self) -> Option<String> {
+        self.fw_status
+            .as_ref()
+            .and_then(|f| f.session.as_ref().map(|s| s.session_id.clone()))
+            .or_else(|| self.fw_status.as_ref().and_then(|f| f.maintenance.as_ref().and_then(|m| m.session_id.clone())))
+            .or_else(|| self.live.as_ref().and_then(|l| l.maintenance.as_ref().and_then(|m| m.session_id.clone())))
+    }
     pub fn plugged_in(&self) -> bool {
         self.glasses.as_ref().is_some_and(|g| g.connected)
     }
@@ -252,7 +321,7 @@ impl State {
     }
     /// Whether the settings in the glasses can be changed now.
     pub fn in_reach(&self) -> bool {
-        self.plugged_in() && self.control_allowed()
+        !self.in_maintenance() && self.plugged_in() && self.control_allowed()
     }
     /// Whether there are glasses at all, even if their settings can't be read.
     pub fn has_glasses(&self) -> bool {
@@ -428,8 +497,7 @@ impl State {
         self.run(Command::new(HOLOS, &["config", "set", key, value], &[Source::Config]).sets());
     }
 
-    /// Saved as well, like every other switch here: the daemon goes back to what is saved whenever
-    /// its config changes, and would undo it at the next change of any setting.
+    /// Persist panel changes and also apply them to the running daemon.
     pub fn set_camera(&mut self, on: bool) {
         if let Some(c) = &mut self.config {
             c.assume("hands.enabled", on);
@@ -452,16 +520,12 @@ impl State {
             self.run(Command::new(HOLOS, &["hands", "setup"], &[]).aside());
         }
     }
-    /// The daemon looks for the models only when the camera starts, so it is started again.
+    /// `holos hands setup` already asks the daemon to reload. A second toggle here
+    /// would override a runtime choice made while the download was in flight.
     pub fn models_came(&mut self, result: Result<(), String>, tx: &mut Tx) -> bool {
         self.downloading = false;
         if let Err(why) = result {
             return self.say(why, true, tx);
-        }
-        let on = self.camera_on() == Some(true);
-        self.run(Command::new(HOLOS, &["hands", "off"], &[]));
-        if on {
-            self.set_camera(true);
         }
         self.say("Hand models installed".into(), false, tx)
     }
@@ -537,6 +601,198 @@ impl State {
         let done = format!("{} deleted", p.name(id));
         p.profiles.remove(id);
         self.run(Command::new(HOLOS, &["profile", "delete", id], &[Source::Profiles]).done(done));
+    }
+
+    // Guided official-OTA firmware workflows (never flashes from Holos).
+
+    fn run_fw_job(&mut self, job: FirmwareJob) {
+        self.fw_error = None;
+        self.fw_busy = Some(job.busy_label());
+        let args = job.args();
+        match &mut self.out {
+            Out::System(system) => system.run_firmware(job),
+            Out::Kept(kept) => {
+                self.fw_busy = None;
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                kept.push(Command::new(HOLOS, &refs, &[Source::Firmware]));
+            }
+        }
+    }
+
+    pub fn check_firmware(&mut self) {
+        if self.fw_busy.is_none() {
+            self.run_fw_job(FirmwareJob::Check);
+        }
+    }
+
+    pub fn open_firmware_review(&mut self) {
+        self.fw_open = true;
+        self.fw_error = None;
+        if self.fw_busy.is_none() && !self.in_maintenance() {
+            self.run_fw_job(FirmwareJob::Preflight);
+        }
+    }
+
+    pub fn close_firmware_review(&mut self) {
+        if !self.in_maintenance() {
+            self.fw_open = false;
+            self.fw_error = None;
+        }
+    }
+
+    pub fn recheck_firmware_preflight(&mut self) {
+        if self.fw_busy.is_none() {
+            self.run_fw_job(FirmwareJob::Preflight);
+        }
+    }
+
+    pub fn toggle_fw_ack(&mut self) {
+        self.fw_ack_risk = !self.fw_ack_risk;
+    }
+
+    pub fn toggle_fw_builds(&mut self) {
+        self.fw_show_builds = !self.fw_show_builds;
+    }
+
+    pub fn prepare_firmware(&mut self, recovery: bool) {
+        if self.fw_busy.is_some() || !self.fw_ack_risk {
+            return;
+        }
+        self.fw_open = true;
+        self.run_fw_job(FirmwareJob::Prepare { recovery });
+    }
+
+    pub fn open_vendor_updater(&mut self, recovery: bool) {
+        if self.fw_busy.is_some() {
+            return;
+        }
+        let session_id = self.active_fw_session_id();
+        self.run_fw_job(FirmwareJob::Open { session_id, recovery });
+    }
+
+    pub fn verify_firmware(&mut self) {
+        if self.fw_busy.is_some() {
+            return;
+        }
+        let session_id = self.active_fw_session_id();
+        self.fw_audio_ok = None;
+        self.run_fw_job(FirmwareJob::Verify { session_id });
+    }
+
+    pub fn finish_firmware(&mut self, force: bool) {
+        if self.fw_busy.is_some() {
+            return;
+        }
+        let session_id = self.active_fw_session_id();
+        self.run_fw_job(FirmwareJob::Finish { session_id, force });
+    }
+
+    pub fn cancel_firmware(&mut self, force: bool) {
+        if self.fw_busy.is_some() {
+            return;
+        }
+        let session_id = self.active_fw_session_id();
+        self.run_fw_job(FirmwareJob::Cancel { session_id, force });
+    }
+
+    pub fn test_firmware_audio(&mut self) {
+        if self.fw_busy.is_some() {
+            return;
+        }
+        self.run_fw_job(FirmwareJob::AudioTest);
+    }
+
+    pub fn confirm_fw_audio(&mut self, ok: bool) {
+        self.fw_audio_ok = Some(ok);
+    }
+
+    pub fn open_vendor_url(&mut self, url: &str) {
+        if !url.starts_with("https://") {
+            return;
+        }
+        self.run(Command::new("xdg-open", &[url], &[]).done("Opened vendor page"));
+    }
+
+    pub fn firmware_replied(&mut self, result: Result<FirmwareReply, String>, tx: &mut Tx) -> bool {
+        self.fw_busy = None;
+        match result {
+            Err(why) => {
+                self.fw_error = Some(why.clone());
+                self.say(why, true, tx)
+            }
+            Ok(FirmwareReply::Check(check)) => {
+                self.fw_error = None;
+                let msg = if check.update_available {
+                    format!("Version {} available", check.target_label.as_deref().unwrap_or("update"))
+                } else {
+                    "Firmware is up to date".into()
+                };
+                self.fw_check = Some(check);
+                self.say(msg, false, tx)
+            }
+            Ok(FirmwareReply::Preflight(pre)) => {
+                self.fw_error = None;
+                self.fw_preflight = Some(pre);
+                true
+            }
+            Ok(FirmwareReply::Prepared(sess)) => {
+                self.fw_error = None;
+                self.fw_open = true;
+                self.fw_verify = None;
+                let phase = sess.phase.clone();
+                let sid = sess.session_id.clone();
+                if let Some(st) = &mut self.fw_status {
+                    st.maintenance = Some(crate::model::MaintenanceInfo {
+                        active: true,
+                        kind: "firmware".into(),
+                        phase,
+                        session_id: Some(sid),
+                        hardware_access_blocked: true,
+                    });
+                    st.session = Some(sess);
+                }
+                self.say("Maintenance active — ready to open XREAL's official updater".into(), false, tx)
+            }
+            Ok(FirmwareReply::Opened(rep)) => {
+                self.fw_error = None;
+                if let Some(st) = &mut self.fw_status {
+                    if let Some(s) = &mut st.session {
+                        s.phase = "vendor_updater_open".into();
+                    }
+                    if let Some(m) = &mut st.maintenance {
+                        m.phase = "vendor_updater_open".into();
+                    }
+                }
+                self.say(rep.message, false, tx)
+            }
+            Ok(FirmwareReply::Verified(rep)) => {
+                self.fw_error = None;
+                let msg = rep.summary.clone();
+                let is_err = matches!(rep.outcome.as_str(), "incomplete" | "recovery_needed");
+                self.fw_verify = Some(rep);
+                self.say(msg, is_err, tx)
+            }
+            Ok(FirmwareReply::Released { canceled }) => {
+                self.fw_error = None;
+                self.fw_open = false;
+                self.fw_ack_risk = false;
+                self.fw_verify = None;
+                if let Some(st) = &mut self.fw_status {
+                    st.maintenance = None;
+                    st.session = None;
+                }
+                if let Some(live) = &mut self.live {
+                    live.maintenance = None;
+                }
+                self.refresh();
+                self.say(
+                    if canceled { "Firmware maintenance canceled" } else { "Firmware maintenance finished" }.into(),
+                    false,
+                    tx,
+                )
+            }
+            Ok(FirmwareReply::AudioTested(msg)) => self.say(msg, false, tx),
+        }
     }
 }
 

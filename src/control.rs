@@ -175,6 +175,7 @@ impl AutoShutdown {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GlassesState {
     pub connected: bool,
     pub product_name: Option<String>,
@@ -200,9 +201,15 @@ pub struct GlassesState {
     pub screen_size_pct: Option<u16>,
     pub screen_size_min_pct: Option<u16>,
     pub screen_size_max_pct: Option<u16>,
+    /// `Some(true)` when limits came live from `GET_SCREEN_SIZE_RANGE`, `Some(false)` when fallback was used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_size_limits_live: Option<bool>,
     pub screen_distance_m: Option<f64>,
     pub screen_distance_min_m: Option<f64>,
     pub screen_distance_max_m: Option<f64>,
+    /// `Some(true)` when limits came live from `GET_SCREEN_DISTANCE_RANGE`, `Some(false)` when fallback was used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_distance_limits_live: Option<bool>,
     /// Simulated diagonal, as shown in the glasses' own menu.
     pub screen_diagonal_in: Option<u16>,
 
@@ -467,14 +474,16 @@ impl GlassesControlClient {
         // still reports everything above.
         if let Ok(pct) = self.get_screen_size_pct().await {
             st.screen_size_pct = Some(pct);
-            let (min, max) = self.screen_size_limits().await;
+            let ((min, max), live) = self.screen_size_limits_with_provenance().await;
             st.screen_size_min_pct = Some(min);
             st.screen_size_max_pct = Some(max);
+            st.screen_size_limits_live = Some(live);
             if let Ok(dm) = self.get_screen_distance_dm().await {
                 st.screen_distance_m = Some(dm_to_m(dm));
-                let (min, max) = self.screen_distance_limits().await;
+                let ((min, max), live) = self.screen_distance_limits_with_provenance().await;
                 st.screen_distance_min_m = Some(dm_to_m(min));
                 st.screen_distance_max_m = Some(dm_to_m(max));
+                st.screen_distance_limits_live = Some(live);
             }
             st.screen_diagonal_in = self.get_screen_diagonal_in().await;
         }
@@ -499,22 +508,34 @@ impl GlassesControlClient {
             .and_then(|v| to_units(v, 1.0))
     }
 
-    /// Allowed size in percent for the current mode, as reported by the glasses.
-    async fn screen_size_limits(&mut self) -> (u16, u16) {
+    /// Allowed size in percent for the current mode, with provenance (`true` = live from glasses).
+    async fn screen_size_limits_with_provenance(&mut self) -> ((u16, u16), bool) {
         if let Some(r) = self.get_range(msg::GET_SCREEN_SIZE_RANGE, 100.0).await {
-            return r;
+            return (r, true);
         }
-        match self.get_u32(msg::GET_ULTRAWIDE).await {
+        let fallback = match self.get_u32(msg::GET_ULTRAWIDE).await {
             Ok(v) if v != 0 => SIZE_LIMITS_ULTRAWIDE_PCT,
             _ => SIZE_LIMITS_PCT,
+        };
+        (fallback, false)
+    }
+
+    /// Allowed size in percent for the current mode, as reported by the glasses.
+    async fn screen_size_limits(&mut self) -> (u16, u16) {
+        self.screen_size_limits_with_provenance().await.0
+    }
+
+    /// Allowed distance in decimetres for the current mode, with provenance (`true` = live from glasses).
+    async fn screen_distance_limits_with_provenance(&mut self) -> ((u16, u16), bool) {
+        match self.get_range(msg::GET_SCREEN_DISTANCE_RANGE, 10.0).await {
+            Some(r) => (r, true),
+            None => (DISTANCE_LIMITS_DM, false),
         }
     }
 
     /// Allowed distance in decimetres for the current mode, as reported by the glasses.
     async fn screen_distance_limits(&mut self) -> (u16, u16) {
-        self.get_range(msg::GET_SCREEN_DISTANCE_RANGE, 10.0)
-            .await
-            .unwrap_or(DISTANCE_LIMITS_DM)
+        self.screen_distance_limits_with_provenance().await.0
     }
 
     /// Step the spatial screen size (percent).

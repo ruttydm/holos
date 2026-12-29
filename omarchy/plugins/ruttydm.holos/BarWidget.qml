@@ -1,4 +1,5 @@
 import QtQuick
+import "Watch.js" as Watch
 import QtQuick.Layouts
 import QtQuick.Shapes
 import Quickshell
@@ -23,10 +24,13 @@ Panel {
   property bool parallaxEnabled: false
   property var profileList: []
   property string activeProfile: ""
+  property var watchedHands: null
+  property bool ownsWatch: false
   property bool known: false      // first status read done
 
   readonly property bool connected: info.connected === true
-  readonly property bool hwConnected: hw.connected === true
+  readonly property bool inMaintenance: info.maintenance === true
+  readonly property bool hwConnected: !inMaintenance && hw.connected === true
   readonly property bool handsEnabled: info.handsEnabled === true
   readonly property bool handsActive: info.handsActive === true
   readonly property string handsMode: info.handsMode || "desktop"
@@ -68,7 +72,7 @@ Panel {
   }
 
   function refreshGlasses() {
-    if (!root.connected) {
+    if (!root.connected || root.inMaintenance) {
       root.hw = ({ connected: false })
       return
     }
@@ -104,16 +108,15 @@ Panel {
   }
 
   function setHandsEnabled(on) {
-    optimistic({ handsEnabled: on, handsActive: on })
     runHolos(["hands", on ? "on" : "off"], "status")
   }
 
   function setHandsMode(mode) {
-    optimistic({ handsMode: mode })
     runHolos(["hands", "mode", mode], "status")
   }
 
   function setHw(setting, val) {
+    if (root.inMaintenance) return
     var patch = {}
     if (setting === "brightness") patch.brightness = Number(val)
     else if (setting === "dimmer") patch.dimmer = String(val)
@@ -129,6 +132,7 @@ Panel {
   }
 
   function applyProfile(id) {
+    if (root.inMaintenance) return
     root.activeProfile = id
     runHolos(["profile", "apply", id], "all")
   }
@@ -157,11 +161,16 @@ Panel {
     var parsed
     try { parsed = JSON.parse(raw) } catch (e) { return }
     if (!parsed || typeof parsed !== "object") return
+    // A slow holos-display query may have started before a newer socket event.
+    if (root.watchedHands) {
+      for (var k in root.watchedHands) parsed[k] = root.watchedHands[k]
+    }
     var prev = root.info
     var first = !root.known
     root.info = parsed
     root.known = true
     if (first) return
+    if (parsed.maintenance === true || prev.maintenance === true) return
     var was = prev.connected === true
     var locked = parsed.locked === true
     var usb = parsed.usb === true
@@ -214,7 +223,11 @@ Panel {
     }
   }
 
-  Component.onCompleted: refresh()
+  Component.onCompleted: {
+    Watch.attach(root)
+    refresh()
+  }
+  Component.onDestruction: Watch.detach(root)
 
   readonly property int monitorCount: Hyprland.monitors.values.length
   onMonitorCountChanged: debounce.restart()
@@ -327,41 +340,61 @@ Panel {
     onTriggered: root.refreshGlasses()
   }
 
-  // Event-driven watcher (0% CPU idle): keeps worn state AND standalone hands state synced live.
+  function receiveHands(patch) {
+    watchedHands = patch
+    optimistic(patch)
+  }
+
+  function receiveEvent(msg) {
+    if (msg.type === "event") {
+      if (msg.event === "worn_changed" && typeof msg.worn === "string") {
+        optimistic({ worn: msg.worn })
+        refresh()
+      } else if (msg.event === "hands_state_changed" && !msg.hands) {
+        // Compatibility with daemons that sent only a detail string.
+        watchedHands = null
+        refresh()
+      } else if (["maintenance_changed", "connected", "disconnected", "config_reloaded"].indexOf(msg.event) !== -1) {
+        refresh()
+      }
+    } else if (msg.type === "state") {
+      var patch = { maintenance: !!(msg.maintenance && msg.maintenance.active === true) }
+      if (msg.worn && typeof msg.worn.state === "string") patch.worn = msg.worn.state
+      optimistic(patch)
+    }
+  }
+
+  function startWatch() {
+    ownsWatch = true
+    if (!senseWatchProc.running) senseWatchProc.running = true
+  }
+
+  function stopWatch() {
+    ownsWatch = false
+    watchRetry.stop()
+    senseWatchProc.running = false
+  }
+
   Timer {
     id: watchRetry
     interval: 2000
-    onTriggered: if (!senseWatchProc.running) senseWatchProc.running = true
+    onTriggered: if (root.ownsWatch) root.startWatch()
   }
 
   Process {
     id: senseWatchProc
-    running: true
     command: ["holos", "watch", "--events-only"]
-    onExited: watchRetry.restart()
+    onExited: {
+      if (root.ownsWatch) {
+        Watch.offline(root)
+        watchRetry.restart()
+      }
+    }
     stdout: SplitParser {
       onRead: function(line) {
         var msg
         try { msg = JSON.parse(line) } catch (e) { return }
-        if (!msg || typeof msg !== "object") return
-        if (msg.type === "event") {
-          if (msg.event === "worn_changed" && typeof msg.worn === "string") {
-            root.optimistic({ worn: msg.worn })
-            root.refresh()
-          } else if (msg.event === "hands_state_changed" || msg.event === "connected" || msg.event === "disconnected") {
-            root.refresh()
-          }
-        } else if (msg.type === "state") {
-          var patch = {}
-          if (msg.worn && typeof msg.worn.state === "string") patch.worn = msg.worn.state
-          if (msg.hands && typeof msg.hands === "object") {
-            patch.handsEnabled = msg.hands.enabled === true
-            patch.handsActive = msg.hands.active === true
-            if (typeof msg.hands.mode === "string") patch.handsMode = msg.hands.mode
-            if (typeof msg.hands.models_ready === "boolean") patch.handsModelsReady = msg.hands.models_ready
-          }
-          root.optimistic(patch)
-        }
+        Watch.deliver(root, msg)
       }
     }
   }
@@ -460,7 +493,9 @@ Panel {
     )
     onPressed: function(b) {
       if (b === Qt.RightButton) {
-        if (root.connected) {
+        if (root.inMaintenance) {
+          root.openControlPanel("glasses")
+        } else if (root.connected) {
           root.optimistic({ laptop: root.info.laptop === "on" ? "off" : "on" })
           root.run(["laptop", "toggle"])
         } else {
@@ -594,17 +629,19 @@ Panel {
                 }
                 Rectangle {
                   id: statusPill
-                  visible: (root.connected && root.wornKnown) || root.handsEnabled
+                  visible: root.inMaintenance || (root.connected && root.wornKnown) || root.handsEnabled
                   anchors.verticalCenter: parent.verticalCenter
                   implicitWidth: pillRow.implicitWidth + Style.space(10)
                   implicitHeight: pillRow.implicitHeight + Style.space(4)
                   width: implicitWidth
                   height: implicitHeight
                   radius: height / 2
-                  readonly property bool pillActive: root.connected ? root.isWorn : root.handsEnabled
-                  color: pillActive
-                    ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.18)
-                    : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.10)
+                  readonly property bool pillActive: root.inMaintenance || (root.connected && root.wornKnown ? root.isWorn : root.handsActive)
+                  color: root.inMaintenance
+                    ? Qt.rgba(0.95, 0.68, 0.22, 0.24)
+                    : (pillActive
+                      ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.18)
+                      : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.10))
                   Row {
                     id: pillRow
                     anchors.centerIn: parent
@@ -614,14 +651,16 @@ Panel {
                       height: width
                       radius: width / 2
                       anchors.verticalCenter: parent.verticalCenter
-                      color: statusPill.pillActive ? root.accent : root.dim
+                      color: root.inMaintenance ? "#f2ad38" : (statusPill.pillActive ? root.accent : root.dim)
                     }
                     Text {
                       textFormat: Text.PlainText
-                      text: root.connected && root.wornKnown
-                        ? root.wornLabel
-                        : (root.handsActive ? strings.t("hands.pillOn") : strings.t("hands.pillSleep"))
-                      color: statusPill.pillActive ? root.accent : root.dim
+                      text: root.inMaintenance
+                        ? "Firmware maintenance"
+                        : (root.connected && root.wornKnown
+                            ? root.wornLabel
+                            : (root.info.handsFailed ? strings.t("hands.failed") : root.handsActive ? strings.t("hands.pillOn") : strings.t("hands.pillSleep")))
+                      color: root.inMaintenance ? "#f2ad38" : (statusPill.pillActive ? root.accent : root.dim)
                       font.family: Style.font.family
                       font.pixelSize: Style.font.caption
                       font.bold: statusPill.pillActive
@@ -690,7 +729,9 @@ Panel {
             Toggle {
               width: parent.width
               label: strings.t("hands.toggle")
-              description: root.handsEnabled ? strings.t("hands.toggle.descOn") : strings.t("hands.toggle.descOff")
+              description: !root.handsEnabled ? strings.t("hands.toggle.descOff")
+                : root.info.handsFailed ? strings.t("hands.failed")
+                : root.handsActive ? strings.t("hands.toggle.descOn") : strings.t("hands.pillSleep")
               foreground: root.fg
               accent: root.accent
               checked: root.handsEnabled

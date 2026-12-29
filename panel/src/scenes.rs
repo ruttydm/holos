@@ -2,7 +2,10 @@
 
 use serde_json::json;
 
-use crate::model::{Config, Display, GestureState, Glasses, Hands, Live, Profiles, TrackedHand};
+use crate::model::{
+    Config, Display, FirmwareCheck, FirmwarePreflight, FirmwareStatus, FirmwareVerify,
+    GestureState, Glasses, Hands, Live, Profiles, TrackedHand,
+};
 use crate::state::{Out, State, Tab};
 use crate::system::{Answer, First};
 use crate::theme::Palette;
@@ -65,6 +68,12 @@ pub const ALL: &[(&str, fn(&mut State))] = &[
     }),
     ("viture", |s| *s = viture(Tab::Glasses)),
     ("viture-sensors", |s| *s = viture(Tab::Sensors)),
+    ("fw-available", |s| *s = fw_available()),
+    ("fw-review-blocked", |s| *s = fw_review_blocked()),
+    ("fw-review-ready", |s| *s = fw_review_ready()),
+    ("fw-maintenance", |s| *s = fw_maintenance()),
+    ("fw-verified", |s| *s = fw_verified()),
+    ("fw-recovery-needed", |s| *s = fw_recovery_needed()),
     ("no-daemon", |s| {
         *s = unplugged(Tab::Sensors);
         s.live = None;
@@ -117,6 +126,17 @@ pub fn viture(tab: Tab) -> State {
     let mut s = worn(tab);
     let glasses = json!({"connected": true, "product_name": "VITURE Pro", "dimmer": "shade", "mode_3d": false});
     s.glasses = Some(read(glasses));
+    s.fw_status = Some(read(json!({
+        "connected": true, "bootloader_detected": false, "device_count": 1,
+        "product_name": "VITURE Pro", "vendor_id": "35ca", "product_id": "101d",
+        "support": {
+            "kind": "vendor_instructions",
+            "provider": "viture",
+            "label": "VITURE Firmware Updater",
+            "url": "https://www.viture.com/en-US/firmware/update",
+            "summary": "Use VITURE's official Chrome WebHID updater and recalibrate after updating."
+        }
+    })));
     s.live.as_mut().expect("the daemon runs").device = Some(read(json!({
         "product": "VITURE Pro", "brand": "viture", "transport": "usb_hid", "driver": "viture_hid",
         "interface": "usb:35ca:101d", "peer": "hid://35ca:101d", "imu_hz": 240.0,
@@ -250,7 +270,207 @@ pub fn worn(tab: Tab) -> State {
         "pose": {"euler_deg": {"yaw": -5.5, "pitch": 9.2, "roll": -11.7},
             "relative_deg": {"yaw": 24.0, "pitch": -0.6, "roll": -1.0}, "temperature_c": 41.5, "calibrated": true}
     }));
-    state(tab, glasses, display, live)
+    let mut s = state(tab, glasses, display, live);
+    s.fw_status = Some(xreal_1s_fw_status(None));
+    s
+}
+
+fn xreal_1s_fw_status(maint: Option<serde_json::Value>) -> FirmwareStatus {
+    let session = maint.as_ref().map(|m| {
+        json!({
+            "session_id": m["session_id"],
+            "phase": m["phase"],
+            "hardware_access_blocked": true,
+            "model": "XREAL 1S",
+            "hw_version": "GF_6",
+            "updater_url": "https://www.xreal.com/ota?otaDebug=1",
+            "recovery_url": "https://www.xreal.com/ota/recovery?otaDebug=1",
+            "recovery_mode": m["phase"] == "recovery_needed",
+            "baseline_versions": {
+                "sw_version": "1.9.1.20260914175625",
+                "system_version": "15.1.03.603_20260914",
+                "dsp_version": "15.A.01.097_20250430"
+            },
+            "expected_versions": {
+                "sw_version": "2.1.0.20261111160643",
+                "system_version": "15.1.03.714_20261119",
+                "dsp_version": "15.A.01.103_20260710"
+            }
+        })
+    });
+    read(json!({
+        "connected": true,
+        "bootloader_detected": false,
+        "device_count": 1,
+        "product_name": "XREAL 1S",
+        "vendor_id": "3318",
+        "product_id": "043e",
+        "hw_version": "GF_6",
+        "installed": {
+            "sw_version": "1.9.1.20260914175625",
+            "system_version": "15.1.03.603_20260914",
+            "dsp_version": "15.A.01.097_20250430"
+        },
+        "support": {
+            "kind": "guided_web_hid",
+            "provider": "xreal_webhid",
+            "spec": {
+                "model": "XREAL 1S",
+                "expected_hw_version": "GF_6",
+                "vendor_id": "3318",
+                "runtime_pid": "043e",
+                "bootloader_pid": "043d",
+                "updater_url": "https://www.xreal.com/ota?otaDebug=1",
+                "recovery_url": "https://www.xreal.com/ota/recovery?otaDebug=1",
+                "support_url": "https://www.xreal.com/support"
+            }
+        },
+        "maintenance": maint,
+        "session": session
+    }))
+}
+
+fn xreal_1s_fw_check() -> FirmwareCheck {
+    read(json!({
+        "provider": "xreal_webhid",
+        "eligible": true,
+        "update_available": true,
+        "installed": {
+            "sw_version": "1.9.1.20260914175625",
+            "system_version": "15.1.03.603_20260914",
+            "dsp_version": "15.A.01.097_20250430"
+        },
+        "target": {
+            "sw_version": "2.1.0.20261111160643",
+            "system_version": "15.1.03.714_20261119",
+            "dsp_version": "15.A.01.103_20260710"
+        },
+        "installed_label": "1.9.1",
+        "target_label": "2.1.0",
+        "change_date": "2026-11-23 08:00:00",
+        "components": [
+            {"component": "pilot", "label": "Firmware (Pilot)", "installed": "1.9.1.20260914175625", "target": "2.1.0.20261111160643", "status": "update_available", "required": true},
+            {"component": "mcu", "label": "System (SoC)", "installed": "15.1.03.603_20260914", "target": "15.1.03.714_20261119", "status": "update_available", "required": true},
+            {"component": "dsp", "label": "DSP", "installed": "15.A.01.097_20250430", "target": "15.A.01.103_20260710", "status": "update_available", "required": true}
+        ],
+        "changelog": [
+            {"title": "REAL 3D", "features": ["Optimized REAL 3D real-time 2D-to-3D conversion at 60 fps."]},
+            {"title": "OSD 2.0", "features": ["Refreshed OSD layout with quick-panel Screen Size and Distance."]}
+        ],
+        "recovery": {
+            "url": "https://www.xreal.com/ota/recovery?otaDebug=1",
+            "version_label": "1.8.1",
+            "wipes_user_data": true,
+            "restores_installed_version": false,
+            "notice": "Official recovery flashes 1.8.1 and erases user data on the glasses. Version 1.9.1 cannot be restored through XREAL's web portal."
+        },
+        "official_url": "https://www.xreal.com/ota?otaDebug=1",
+        "recovery_url": "https://www.xreal.com/ota/recovery?otaDebug=1",
+        "support_url": "https://www.xreal.com/support",
+        "notes": ["Full-SBS 3D EDID remains 3840×1080@60Hz in official v2.1.0."]
+    }))
+}
+
+pub fn fw_available() -> State {
+    let mut s = worn(Tab::Glasses);
+    s.fw_check = Some(xreal_1s_fw_check());
+    s
+}
+
+pub fn fw_review_blocked() -> State {
+    let mut s = fw_available();
+    s.fw_open = true;
+    s.fw_preflight = Some(read::<FirmwarePreflight>(json!({
+        "phase": "blocked",
+        "eligible": true,
+        "ready": false,
+        "provider": "xreal_webhid",
+        "host_advisory": "Asahi Linux is an experimental OTA host. macOS/Windows Chrome or Beam Pro is lower risk.",
+        "checks": [
+            {"id": "power.ac_and_battery", "title": "Power", "severity": "block", "result": "pass", "message": "Connected to power · 85%."},
+            {"id": "display.internal", "title": "Laptop display", "severity": "block", "result": "fail", "message": "Laptop display (eDP-1) is off.", "remediation": "Turn on eDP-1 before updating.", "action": "laptop_on"},
+            {"id": "usb.bootloader_rule", "title": "Bootloader udev rule", "severity": "block", "result": "fail", "message": "No effective udev rule (< 73) covers bootloader HID 3318:043d.", "remediation": "Install 70-holos-glasses.rules to /etc/udev/rules.d/."}
+        ]
+    })));
+    s
+}
+
+pub fn fw_review_ready() -> State {
+    let mut s = fw_available();
+    s.fw_open = true;
+    s.fw_preflight = Some(read::<FirmwarePreflight>(json!({
+        "phase": "ready",
+        "eligible": true,
+        "ready": true,
+        "provider": "xreal_webhid",
+        "host_advisory": "Asahi Linux is an experimental OTA host. macOS/Windows Chrome or Beam Pro is lower risk.",
+        "checks": [
+            {"id": "power.ac_and_battery", "title": "Power", "severity": "block", "result": "pass", "message": "Connected to power · 90%."},
+            {"id": "display.internal", "title": "Laptop display", "severity": "block", "result": "pass", "message": "Laptop display (eDP-1) is active and awake."},
+            {"id": "usb.runtime_hid", "title": "USB HID permissions", "severity": "block", "result": "pass", "message": "Read/write WebHID access confirmed on /dev/hidraw3."},
+            {"id": "usb.bootloader_rule", "title": "Bootloader udev rule", "severity": "block", "result": "pass", "message": "Bootloader PID 3318:043d covered by /etc/udev/rules.d/70-holos-glasses.rules."}
+        ]
+    })));
+    s
+}
+
+pub fn fw_maintenance() -> State {
+    let mut s = fw_available();
+    let maint = json!({
+        "active": true, "kind": "firmware", "phase": "vendor_updater_open",
+        "session_id": "fw-demo-1", "hardware_access_blocked": true
+    });
+    s.fw_status = Some(xreal_1s_fw_status(Some(maint.clone())));
+    s.live.as_mut().unwrap().maintenance = Some(read(maint));
+    s.fw_open = true;
+    s
+}
+
+pub fn fw_verified() -> State {
+    let mut s = fw_maintenance();
+    let maint = json!({
+        "active": true, "kind": "firmware", "phase": "verified",
+        "session_id": "fw-demo-1", "hardware_access_blocked": true
+    });
+    s.fw_status = Some(xreal_1s_fw_status(Some(maint.clone())));
+    s.live.as_mut().unwrap().maintenance = Some(read(maint));
+    s.fw_verify = Some(read::<FirmwareVerify>(json!({
+        "session_id": "fw-demo-1",
+        "outcome": "verified",
+        "summary": "Verified 2.1.0. IMU tracking, control RPCs, and USB audio look healthy.",
+        "audio_sink_found": true,
+        "checks": [
+            {"id": "verify.usb", "title": "USB runtime mode", "severity": "block", "result": "pass", "message": "Glasses reconnected in runtime mode (3318:043e)."},
+            {"id": "verify.imu", "title": "IMU telemetry (port 52998)", "severity": "block", "result": "pass", "message": "IMU verified at 1000 Hz (3000 IMU + 1200 mag reports, 0 dropped bytes)."},
+            {"id": "verify.versions", "title": "Firmware versions", "severity": "block", "result": "pass", "message": "All 3 components match target (2.1.0 / 15.1.03.714 / 15.A.01.103)."},
+            {"id": "verify.audio_sink", "title": "PipeWire audio sink", "severity": "warn", "result": "pass", "message": "XREAL USB audio sink detected.", "action": "audio_test"}
+        ],
+        "recovery_url": "https://www.xreal.com/ota/recovery?otaDebug=1",
+        "support_url": "https://www.xreal.com/support"
+    })));
+    s
+}
+
+pub fn fw_recovery_needed() -> State {
+    let mut s = fw_maintenance();
+    let maint = json!({
+        "active": true, "kind": "firmware", "phase": "recovery_needed",
+        "session_id": "fw-demo-1", "hardware_access_blocked": true
+    });
+    s.fw_status = Some(xreal_1s_fw_status(Some(maint.clone())));
+    s.live.as_mut().unwrap().maintenance = Some(read(maint));
+    s.fw_verify = Some(read::<FirmwareVerify>(json!({
+        "session_id": "fw-demo-1",
+        "outcome": "recovery_needed",
+        "summary": "Glasses remained in bootloader mode. Official recovery is required.",
+        "audio_sink_found": false,
+        "checks": [
+            {"id": "verify.usb", "title": "USB runtime mode", "severity": "block", "result": "fail", "message": "Glasses are in U-Boot bootloader mode (3318:043d).", "remediation": "Open XREAL's official recovery portal."}
+        ],
+        "recovery_url": "https://www.xreal.com/ota/recovery?otaDebug=1",
+        "support_url": "https://www.xreal.com/support"
+    })));
+    s
 }
 
 fn config() -> serde_json::Value {

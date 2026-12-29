@@ -32,6 +32,9 @@ icons! {
     SAVE "save" r#"<path d="M8 2.2V9.6M5 6.9L8 9.9L11 6.9M2.6 10.6V12.2A1.4 1.4 0 0 0 4 13.6H12A1.4 1.4 0 0 0 13.4 12.2V10.6"/>"#;
     CHECK "check" r#"<path d="M3.2 8.4L6.4 11.6L12.8 4.8"/>"#;
     WARNING "warning" r#"<path d="M8 2.4L14.4 13.2H1.6Z"/><path d="M8 6.6V9.4M8 11.3V11.4"/>"#;
+    BACK "back" r#"<path d="M10 3.2L5.2 8L10 12.8"/>"#;
+    SHIELD "shield" r#"<path d="M8 1.8L13.2 3.8V7.8C13.2 11.1 10.9 13.2 8 14.3C5.1 13.2 2.8 11.1 2.8 7.8V3.8Z"/><path d="M5.7 8.1L7.3 9.7L10.5 6.4"/>"#;
+    EXTERNAL "external" r#"<path d="M6.4 3.2H3.6A1.2 1.2 0 0 0 2.4 4.4V12.4A1.2 1.2 0 0 0 3.6 13.6H11.6A1.2 1.2 0 0 0 12.8 12.4V9.6"/><path d="M9.2 2.4H13.6V6.8M13.4 2.6L7.4 8.6"/>"#;
 }
 
 /// Holos "Aperture H" brand mark — strictly symmetrical across both X=32 and Y=32 axes.

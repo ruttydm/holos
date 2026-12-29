@@ -71,11 +71,11 @@ enabled = false
 # "desktop" (Hyprland/media/volume shortcuts), "spatial" (3D Holofacts & parts CAD), or "passthrough"
 mode = "desktop"
 camera_device = "auto"
-target_fps = 25
+target_fps = 30
 idle_fps = 5
 idle_sleep_secs = 30.0
-filter_min_cutoff = 1.2
-filter_beta = 0.04
+filter_min_cutoff = 3.0
+filter_beta = 25.0
 # Hysteresis pinch clutch (zero accidental triggers while typing on keyboard)
 pinch_engage_ratio = 0.45
 pinch_release_ratio = 0.75

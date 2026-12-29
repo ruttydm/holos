@@ -25,10 +25,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 pub const PROTOCOL_VERSION: u32 = 2;
 
@@ -83,6 +84,17 @@ impl PoseSnapshot {
     }
 }
 
+/// Cross-process maintenance state advertised over `holos.sock` during firmware updates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintenanceStatus {
+    pub active: bool,
+    pub kind: String,
+    pub phase: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub hardware_access_blocked: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StateMessage {
     pub v: u32,
@@ -94,6 +106,8 @@ pub struct StateMessage {
     pub worn: WornSnapshot,
     pub pose: Option<PoseSnapshot>,
     pub hands: HandsSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maintenance: Option<MaintenanceStatus>,
 }
 
 impl StateMessage {
@@ -105,6 +119,13 @@ impl StateMessage {
     }
 
     pub fn disconnected_with_hands(hands: HandsSnapshot) -> Self {
+        Self::disconnected_with_hands_and_maintenance(hands, None)
+    }
+
+    pub fn disconnected_with_hands_and_maintenance(
+        hands: HandsSnapshot,
+        maintenance: Option<MaintenanceStatus>,
+    ) -> Self {
         let now = now_unix_ms();
         Self {
             v: PROTOCOL_VERSION,
@@ -122,6 +143,7 @@ impl StateMessage {
             },
             pose: None,
             hands,
+            maintenance,
         }
     }
 }
@@ -140,6 +162,8 @@ pub struct EventMessage {
     pub previous_worn: Option<WornState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hands: Option<serde_json::Value>,
 }
 
 impl EventMessage {
@@ -159,6 +183,7 @@ impl EventMessage {
             worn,
             previous_worn,
             detail,
+            hands: None,
         }
     }
 }
@@ -172,6 +197,8 @@ pub struct AckMessage {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maintenance: Option<MaintenanceStatus>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -191,6 +218,8 @@ pub enum ClientCommand {
     ReloadConfig,
     HandsSet {
         #[serde(default)]
+        saved: bool,
+        #[serde(default)]
         enabled: Option<bool>,
         #[serde(default)]
         mode: Option<HandsMode>,
@@ -198,18 +227,49 @@ pub enum ClientCommand {
     InjectHands {
         frame: RawHandFrame,
     },
+    MaintenanceStatus,
+    MaintenanceAcquire {
+        session_id: String,
+        #[serde(default = "default_maint_kind")]
+        kind: String,
+        #[serde(default = "default_maint_phase")]
+        phase: String,
+    },
+    MaintenanceRelease {
+        #[serde(default)]
+        session_id: Option<String>,
+    },
 }
 
-#[derive(Debug, Clone)]
+fn default_maint_kind() -> String {
+    "firmware".into()
+}
+
+fn default_maint_phase() -> String {
+    "quiesced".into()
+}
+
+#[derive(Debug)]
 pub enum DaemonControl {
     Recenter,
     Recalibrate,
     ReloadConfig,
     HandsSet {
+        saved: bool,
         enabled: Option<bool>,
         mode: Option<HandsMode>,
     },
     InjectHands(RawHandFrame),
+    MaintenanceAcquire {
+        session_id: String,
+        kind: String,
+        phase: String,
+        reply: oneshot::Sender<Result<MaintenanceStatus, String>>,
+    },
+    MaintenanceRelease {
+        session_id: Option<String>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -307,47 +367,112 @@ impl IpcHub {
     }
 
     fn set_state_inner(&self, next: StateMessage, broadcast_if_listeners: bool, immediate: bool) {
-        {
-            let mut guard = self.state.write().unwrap();
-            *guard = next.clone();
-        }
-        if broadcast_if_listeners && self.tx.receiver_count() > 0 {
-            if let Ok(line) = serde_json::to_string(&next) {
-                let _ = self.tx.send(BroadcastItem::State {
-                    line: Arc::new(line),
-                    immediate,
-                });
-            }
+        let mut guard = self.state.write().unwrap();
+        *guard = next;
+        if broadcast_if_listeners {
+            self.broadcast_state(&guard, immediate);
         }
     }
 
-    /// Update only the `hands` block of the shared state and broadcast to listeners
-    /// (works standalone even when no AR glasses are connected).
-    /// When `immediate` is true (e.g. camera started/stopped/errored), bypasses per-client rate limiting.
+    // Serialize and enqueue under the same lock as the mutation, so concurrent
+    // glasses and camera publishers cannot reorder snapshots on the wire.
+    fn broadcast_state(&self, state: &StateMessage, immediate: bool) {
+        // An events-only bar must not force full landmark encoding at IMU rate.
+        if self.tx.receiver_count() > 0
+            && !self.subscriber_rates.lock().unwrap().is_empty()
+            && let Ok(line) = serde_json::to_string(state)
+        {
+            let _ = self.tx.send(BroadcastItem::State {
+                line: Arc::new(line),
+                immediate,
+            });
+        }
+    }
+
+    pub fn update_glasses(&self, update: impl FnOnce(&mut StateMessage), immediate: bool) {
+        let mut state = self.state.write().unwrap();
+        update(&mut state);
+        self.broadcast_state(&state, immediate);
+    }
+
+    pub fn disconnect_glasses(&self) {
+        self.update_glasses(
+            |state| {
+                let now = now_unix_ms();
+                state.ts_ms = now;
+                state.connected = false;
+                state.device = None;
+                state.pose = None;
+                state.worn = WornSnapshot {
+                    state: WornState::Unknown,
+                    worn: false,
+                    confidence: 0.,
+                    source: WornSource::None,
+                    since_ms: now,
+                    motion: None,
+                };
+            },
+            true,
+        );
+    }
+
+    /// Keep events-only listeners informed of lifecycle transitions, but never
+    /// turn ordinary landmark motion or FPS changes into a stream of events.
     pub fn update_hands(
         &self,
         hands: HandsSnapshot,
         broadcast_if_listeners: bool,
         immediate: bool,
     ) {
-        let next = {
-            let mut guard = self.state.write().unwrap();
-            guard.ts_ms = now_unix_ms();
-            guard.hands = hands;
-            guard.clone()
-        };
-        if broadcast_if_listeners && self.tx.receiver_count() > 0 {
-            if let Ok(line) = serde_json::to_string(&next) {
-                let _ = self.tx.send(BroadcastItem::State {
-                    line: Arc::new(line),
-                    immediate,
-                });
+        let mut guard = self.state.write().unwrap();
+        let old = &guard.hands;
+        let changed = old.enabled != hands.enabled
+            || old.active != hands.active
+            || old.mode != hands.mode
+            || old.sleeping != hands.sleeping
+            || old.models_ready != hands.models_ready
+            || old.error != hands.error;
+        guard.ts_ms = now_unix_ms();
+        guard.hands = hands;
+        if broadcast_if_listeners {
+            self.broadcast_state(&guard, immediate || changed);
+            if changed {
+                let h = &guard.hands;
+                let mut event = EventMessage::new(
+                    "hands_state_changed",
+                    guard.connected,
+                    None,
+                    None,
+                    Some(format!("enabled={} mode={}", h.enabled, h.mode.as_str())),
+                );
+                event.hands = Some(serde_json::json!({
+                    "enabled":h.enabled,"active":h.active,"mode":h.mode,"sleeping":h.sleeping,
+                    "models_ready":h.models_ready,"error":h.error
+                }));
+                self.emit_event(event);
             }
         }
     }
 
     pub fn current_hands(&self) -> HandsSnapshot {
         self.state.read().unwrap().hands.clone()
+    }
+
+    pub fn current_maintenance(&self) -> Option<MaintenanceStatus> {
+        self.state.read().unwrap().maintenance.clone()
+    }
+
+    /// Atomically update the maintenance status in shared state and broadcast immediately.
+    pub fn set_maintenance(&self, maintenance: Option<MaintenanceStatus>) {
+        let mut guard = self.state.write().unwrap();
+        guard.ts_ms = now_unix_ms();
+        guard.maintenance = maintenance;
+        if guard.maintenance.as_ref().is_some_and(|m| m.active) {
+            guard.connected = false;
+            guard.device = None;
+            guard.pose = None;
+        }
+        self.broadcast_state(&guard, true);
     }
 
     pub fn emit_event(&self, evt: EventMessage) {
@@ -472,9 +597,10 @@ impl Drop for SubscriberRateGuard {
 
 async fn handle_client(stream: UnixStream, hub: Arc<IpcHub>) {
     let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
+    let mut lines = BufReader::new(read_half).lines();
     let mut rx = hub.tx.subscribe();
-    let rate_guard = SubscriberRateGuard::new(hub.clone(), hub.default_publish_hz);
+    let default_hz = hub.default_hz_x100.load(Ordering::Relaxed) as f64 / 100.;
+    let rate_guard = SubscriberRateGuard::new(hub.clone(), default_hz);
 
     // Send initial state snapshot immediately on connect.
     let initial = hub.current_state_json();
@@ -483,39 +609,37 @@ async fn handle_client(stream: UnixStream, hub: Arc<IpcHub>) {
     }
 
     let mut events_only = false;
-    let mut min_interval = rate_to_interval(hub.default_publish_hz);
+    let mut min_interval = rate_to_interval(default_hz);
     let mut last_state_sent = Instant::now();
-    let mut line_buf = String::new();
+    let mut pending: Option<Arc<String>> = None;
 
     loop {
         tokio::select! {
-            read_res = reader.read_line(&mut line_buf) => {
+            // Lines::next_line is cancellation-safe when a broadcast wins the select.
+            read_res = lines.next_line() => {
                 match read_res {
-                    Ok(0) => break,
-                    Ok(_) => {
+                    Ok(None) => break,
+                    Ok(Some(line_buf)) => {
                         let trimmed = line_buf.trim();
                         if !trimmed.is_empty() {
                             match serde_json::from_str::<ClientCommand>(trimmed) {
                                 Ok(ClientCommand::Status) => {
+                                    pending = None;
                                     let snap = hub.current_state_json();
                                     if write_line(&mut write_half, &snap).await.is_err() {
                                         break;
                                     }
                                 }
                                 Ok(ClientCommand::Subscribe { rate_hz, events_only: eo, topics: _ }) => {
-                                    events_only = eo;
-                                    if let Some(hz) = rate_hz {
-                                        if hz <= 0.0 {
-                                            events_only = true;
-                                            rate_guard.set_rate(None);
-                                        } else {
-                                            let clamped = hz.clamp(0.2, 120.0);
-                                            events_only = false;
-                                            min_interval = rate_to_interval(clamped);
-                                            rate_guard.set_rate(Some(clamped));
-                                        }
-                                    } else if events_only {
+                                    let rate = rate_hz.unwrap_or(hub.default_hz_x100.load(Ordering::Relaxed) as f64 / 100.);
+                                    events_only = eo || rate <= 0.;
+                                    if events_only {
+                                        pending = None;
                                         rate_guard.set_rate(None);
+                                    } else {
+                                        let hz = rate.clamp(0.2, 120.);
+                                        min_interval = rate_to_interval(hz);
+                                        rate_guard.set_rate(Some(hz));
                                     }
                                     let ack = AckMessage {
                                         v: PROTOCOL_VERSION,
@@ -523,6 +647,7 @@ async fn handle_client(stream: UnixStream, hub: Arc<IpcHub>) {
                                         cmd: "subscribe".into(),
                                         ok: true,
                                         error: None,
+                                        maintenance: None,
                                     };
                                     if write_json(&mut write_half, &ack).await.is_err() {
                                         break;
@@ -536,6 +661,7 @@ async fn handle_client(stream: UnixStream, hub: Arc<IpcHub>) {
                                         cmd: "recenter".into(),
                                         ok,
                                         error: None,
+                                        maintenance: None,
                                     };
                                     if write_json(&mut write_half, &ack).await.is_err() {
                                         break;
@@ -549,6 +675,7 @@ async fn handle_client(stream: UnixStream, hub: Arc<IpcHub>) {
                                         cmd: "recalibrate".into(),
                                         ok,
                                         error: None,
+                                        maintenance: None,
                                     };
                                     if write_json(&mut write_half, &ack).await.is_err() {
                                         break;
@@ -562,15 +689,16 @@ async fn handle_client(stream: UnixStream, hub: Arc<IpcHub>) {
                                         cmd: "reload_config".into(),
                                         ok,
                                         error: None,
+                                        maintenance: None,
                                     };
                                     if write_json(&mut write_half, &ack).await.is_err() {
                                         break;
                                     }
                                 }
-                                Ok(ClientCommand::HandsSet { enabled, mode }) => {
+                                Ok(ClientCommand::HandsSet { enabled, mode, saved }) => {
                                     let ok = hub
                                         .ctrl_tx
-                                        .send(DaemonControl::HandsSet { enabled, mode })
+                                        .send(DaemonControl::HandsSet { enabled, mode, saved })
                                         .is_ok();
                                     let ack = AckMessage {
                                         v: PROTOCOL_VERSION,
@@ -578,6 +706,7 @@ async fn handle_client(stream: UnixStream, hub: Arc<IpcHub>) {
                                         cmd: "hands_set".into(),
                                         ok,
                                         error: None,
+                                        maintenance: None,
                                     };
                                     if write_json(&mut write_half, &ack).await.is_err() {
                                         break;
@@ -591,6 +720,126 @@ async fn handle_client(stream: UnixStream, hub: Arc<IpcHub>) {
                                         cmd: "inject_hands".into(),
                                         ok,
                                         error: None,
+                                        maintenance: None,
+                                    };
+                                    if write_json(&mut write_half, &ack).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(ClientCommand::MaintenanceStatus) => {
+                                    let ack = AckMessage {
+                                        v: PROTOCOL_VERSION,
+                                        msg_type: "ack",
+                                        cmd: "maintenance_status".into(),
+                                        ok: true,
+                                        error: None,
+                                        maintenance: hub.current_maintenance(),
+                                    };
+                                    if write_json(&mut write_half, &ack).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(ClientCommand::MaintenanceAcquire {
+                                    session_id,
+                                    kind,
+                                    phase,
+                                }) => {
+                                    let (reply_tx, reply_rx) = oneshot::channel();
+                                    let sent = hub
+                                        .ctrl_tx
+                                        .send(DaemonControl::MaintenanceAcquire {
+                                            session_id,
+                                            kind,
+                                            phase,
+                                            reply: reply_tx,
+                                        })
+                                        .is_ok();
+                                    let ack = if !sent {
+                                        AckMessage {
+                                            v: PROTOCOL_VERSION,
+                                            msg_type: "ack",
+                                            cmd: "maintenance_acquire".into(),
+                                            ok: false,
+                                            error: Some("daemon control channel closed".into()),
+                                            maintenance: None,
+                                        }
+                                    } else {
+                                        match tokio::time::timeout(Duration::from_secs(6), reply_rx).await {
+                                            Ok(Ok(Ok(m))) => AckMessage {
+                                                v: PROTOCOL_VERSION,
+                                                msg_type: "ack",
+                                                cmd: "maintenance_acquire".into(),
+                                                ok: true,
+                                                error: None,
+                                                maintenance: Some(m),
+                                            },
+                                            Ok(Ok(Err(e))) => AckMessage {
+                                                v: PROTOCOL_VERSION,
+                                                msg_type: "ack",
+                                                cmd: "maintenance_acquire".into(),
+                                                ok: false,
+                                                error: Some(e),
+                                                maintenance: hub.current_maintenance(),
+                                            },
+                                            _ => AckMessage {
+                                                v: PROTOCOL_VERSION,
+                                                msg_type: "ack",
+                                                cmd: "maintenance_acquire".into(),
+                                                ok: false,
+                                                error: Some("timed out waiting for daemon quiescence".into()),
+                                                maintenance: hub.current_maintenance(),
+                                            },
+                                        }
+                                    };
+                                    if write_json(&mut write_half, &ack).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(ClientCommand::MaintenanceRelease { session_id }) => {
+                                    let (reply_tx, reply_rx) = oneshot::channel();
+                                    let sent = hub
+                                        .ctrl_tx
+                                        .send(DaemonControl::MaintenanceRelease {
+                                            session_id,
+                                            reply: reply_tx,
+                                        })
+                                        .is_ok();
+                                    let ack = if !sent {
+                                        AckMessage {
+                                            v: PROTOCOL_VERSION,
+                                            msg_type: "ack",
+                                            cmd: "maintenance_release".into(),
+                                            ok: false,
+                                            error: Some("daemon control channel closed".into()),
+                                            maintenance: None,
+                                        }
+                                    } else {
+                                        match tokio::time::timeout(Duration::from_secs(6), reply_rx).await {
+                                            Ok(Ok(Ok(()))) => AckMessage {
+                                                v: PROTOCOL_VERSION,
+                                                msg_type: "ack",
+                                                cmd: "maintenance_release".into(),
+                                                ok: true,
+                                                error: None,
+                                                maintenance: None,
+                                            },
+                                            Ok(Ok(Err(e))) => AckMessage {
+                                                v: PROTOCOL_VERSION,
+                                                msg_type: "ack",
+                                                cmd: "maintenance_release".into(),
+                                                ok: false,
+                                                error: Some(e),
+                                                maintenance: hub.current_maintenance(),
+                                            },
+                                            _ => AckMessage {
+                                                v: PROTOCOL_VERSION,
+                                                msg_type: "ack",
+                                                cmd: "maintenance_release".into(),
+                                                ok: false,
+                                                error: Some("timed out waiting for maintenance release".into()),
+                                                maintenance: hub.current_maintenance(),
+                                            },
+                                        }
                                     };
                                     if write_json(&mut write_half, &ack).await.is_err() {
                                         break;
@@ -603,6 +852,7 @@ async fn handle_client(stream: UnixStream, hub: Arc<IpcHub>) {
                                         cmd: "unknown".into(),
                                         ok: false,
                                         error: Some(e.to_string()),
+                                        maintenance: None,
                                     };
                                     if write_json(&mut write_half, &ack).await.is_err() {
                                         break;
@@ -610,10 +860,16 @@ async fn handle_client(stream: UnixStream, hub: Arc<IpcHub>) {
                                 }
                             }
                         }
-                        line_buf.clear();
+
                     }
                     Err(_) => break,
                 }
+            }
+            // Coalesce a burst, including its final sample if the source goes quiet.
+            _ = tokio::time::sleep_until(last_state_sent + min_interval), if pending.is_some() => {
+                let line = pending.take().unwrap();
+                last_state_sent = Instant::now();
+                if write_line(&mut write_half, &line).await.is_err() { break; }
             }
             bcast = rx.recv() => {
                 match bcast {
@@ -627,13 +883,21 @@ async fn handle_client(stream: UnixStream, hub: Arc<IpcHub>) {
                             continue;
                         }
                         if immediate || last_state_sent.elapsed() >= min_interval {
+                            pending = None;
                             last_state_sent = Instant::now();
                             if write_line(&mut write_half, &line).await.is_err() {
                                 break;
                             }
+                        } else {
+                            pending = Some(line);
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        rx = hub.tx.subscribe();
+                        pending = None;
+                        if events_only { break; } // Reconnect for a fresh initial state.
+                        if write_line(&mut write_half, &hub.current_state_json()).await.is_err() { break; }
+                    },
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -710,6 +974,7 @@ mod tests {
         assert!(matches!(
             ctrl_rx.try_recv(),
             Ok(DaemonControl::HandsSet {
+                saved: false,
                 enabled: Some(true),
                 mode: Some(HandsMode::Spatial)
             })
@@ -764,5 +1029,254 @@ mod tests {
 
         let _ = shut_tx.send(true);
         let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn maintenance_acquire_awaits_daemon_completion_ack() {
+        let sock_path = std::env::temp_dir().join(format!(
+            "holos-maint-ipc-test-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+
+        let listener = bind_socket(&sock_path).await.unwrap();
+        let _guard = SocketGuard {
+            primary: sock_path.clone(),
+            legacy_symlink: None,
+        };
+        let (hub, mut ctrl_rx) = IpcHub::new(30.0);
+        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+
+        let server_task = tokio::spawn(serve_socket(listener, hub.clone(), shut_rx));
+        let hub_bg = hub.clone();
+        let daemon_sim = tokio::spawn(async move {
+            while let Some(cmd) = ctrl_rx.recv().await {
+                match cmd {
+                    DaemonControl::MaintenanceAcquire {
+                        session_id,
+                        kind,
+                        phase,
+                        reply,
+                    } => {
+                        let st = MaintenanceStatus {
+                            active: true,
+                            kind,
+                            phase,
+                            session_id: Some(session_id),
+                            hardware_access_blocked: true,
+                        };
+                        hub_bg.set_maintenance(Some(st.clone()));
+                        let _ = reply.send(Ok(st));
+                    }
+                    DaemonControl::MaintenanceRelease { reply, .. } => {
+                        hub_bg.set_maintenance(None);
+                        let _ = reply.send(Ok(()));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut reader = BufReader::new(r);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+
+        w.write_all(b"{\"cmd\":\"maintenance_status\"}\n").await.unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let st_ack: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(st_ack["cmd"], "maintenance_status");
+        assert_eq!(st_ack["ok"], true);
+        assert!(st_ack.get("maintenance").is_none());
+
+        w.write_all(
+            b"{\"cmd\":\"maintenance_acquire\",\"session_id\":\"fw-1\",\"kind\":\"firmware\",\"phase\":\"quiesced\"}\n",
+        )
+        .await
+        .unwrap();
+        let mut got_ack = None;
+        for _ in 0..4 {
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if v["type"] == "ack" {
+                got_ack = Some(v);
+                break;
+            }
+        }
+        let acq = got_ack.expect("acquire ack");
+        assert_eq!(acq["cmd"], "maintenance_acquire");
+        assert_eq!(acq["ok"], true);
+        assert_eq!(acq["maintenance"]["session_id"], "fw-1");
+        assert!(hub.current_maintenance().is_some());
+
+        w.write_all(b"{\"cmd\":\"maintenance_release\",\"session_id\":\"fw-1\"}\n")
+            .await
+            .unwrap();
+        let mut got_rel = None;
+        for _ in 0..4 {
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if v["type"] == "ack" {
+                got_rel = Some(v);
+                break;
+            }
+        }
+        assert_eq!(got_rel.unwrap()["ok"], true);
+        assert!(hub.current_maintenance().is_none());
+
+        let _ = shut_tx.send(true);
+        let _ = daemon_sim.await;
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn hands_survive_pose_and_disconnect_and_final_frame_is_flushed() {
+        for hz in [15, 60] {
+            let (hub, _) = IpcHub::new(2.);
+            let (client, server) = UnixStream::pair().unwrap();
+            let task = tokio::spawn(handle_client(server, hub.clone()));
+            let (r, mut w) = client.into_split();
+            let mut lines = BufReader::new(r).lines();
+            lines.next_line().await.unwrap().unwrap();
+            w.write_all(format!("{{\"cmd\":\"subscribe\",\"rate_hz\":{hz}}}\n").as_bytes())
+                .await
+                .unwrap();
+            assert!(lines.next_line().await.unwrap().unwrap().contains("ack"));
+            // Interleave a split command and several state changes.
+            w.write_all(b"{\"cmd\":\"rec").await.unwrap();
+            let mut h = hub.current_hands();
+            for fps in [5., 15., 25.] {
+                h.fps = fps;
+                hub.update_hands(h.clone(), true, false);
+            }
+            hub.update_glasses(|s| s.connected = true, false);
+            let line = tokio::time::timeout(Duration::from_millis(350), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let state: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(state["hands"]["fps"], 25.);
+            assert_eq!(state["connected"], true);
+            hub.disconnect_glasses();
+            assert_eq!(hub.current_hands(), h);
+            assert!(
+                lines
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .contains("\"connected\":false")
+            );
+            w.write_all(b"enter\"}\n").await.unwrap();
+            assert!(
+                lines
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .contains("\"cmd\":\"recenter\"")
+            );
+            drop(w);
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn events_only_wins_over_rate_and_reports_lifecycle_once() {
+        let (hub, _) = IpcHub::new(2.);
+        let (client, server) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(handle_client(server, hub.clone()));
+        let (r, mut w) = client.into_split();
+        let mut lines = BufReader::new(r).lines();
+        lines.next_line().await.unwrap().unwrap();
+        w.write_all(b"{\"cmd\":\"subscribe\",\"events_only\":true,\"rate_hz\":60}\n")
+            .await
+            .unwrap();
+        lines.next_line().await.unwrap().unwrap();
+        assert_eq!(hub.effective_broadcast_hz(), 2.);
+        let mut h = hub.current_hands();
+        h.enabled = true;
+        hub.update_hands(h.clone(), true, true);
+        h.fps = 25.;
+        hub.update_hands(h.clone(), true, true);
+        h.error = Some("camera busy".into());
+        hub.update_hands(h, true, true);
+        for _ in 0..2 {
+            let line = tokio::time::timeout(Duration::from_secs(1), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(line.contains("hands_state_changed"));
+            let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(event["hands"]["enabled"], true);
+            assert!(event["hands"].get("hands").is_none());
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), lines.next_line())
+                .await
+                .is_err()
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn mirrored_right_swipe_reaches_events_socket_without_desktop_action() {
+        use crate::hands::{HandsConfig, HandsManager};
+        use std::sync::atomic::AtomicBool;
+
+        let (hub, mut commands) = IpcHub::new(30.);
+        let connected = Arc::new(AtomicBool::new(false));
+        let cfg = HandsConfig {
+            mode: HandsMode::Passthrough,
+            ..Default::default()
+        };
+        let (mgr, _) = HandsManager::new(cfg, connected.clone());
+        let (client, server) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(handle_client(server, hub.clone()));
+        let (r, mut w) = client.into_split();
+        let mut lines = BufReader::new(r).lines();
+        lines.next_line().await.unwrap().unwrap();
+        w.write_all(b"{\"cmd\":\"subscribe\",\"events_only\":true}\n")
+            .await
+            .unwrap();
+        lines.next_line().await.unwrap().unwrap();
+        for (ts, x) in [(0, 0.3), (80, 0.3), (160, 0.56)] {
+            let mut lm = [[x, 0.4, 0.]; 21];
+            lm[0][1] = 0.54;
+            lm[5][0] -= 0.05;
+            lm[17][0] += 0.05;
+            lm[4] = [x - 0.01, 0.35, 0.];
+            lm[8] = [x, 0.35, 0.];
+            let cmd = serde_json::json!({"cmd":"inject_hands","frame":{"ts_ms":ts,"hands":[{"handedness":"right","landmarks":lm}]}});
+            w.write_all(format!("{cmd}\n").as_bytes()).await.unwrap();
+            let Some(DaemonControl::InjectHands(frame)) = commands.recv().await else {
+                panic!("missing frame")
+            };
+            let update = mgr.inject_raw_frame(frame, 0).await;
+            assert!(update.action_ran.is_none());
+            crate::daemon::publish_hands_update(&hub, &connected, update);
+        }
+        let event = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let line = lines.next_line().await.unwrap().unwrap();
+                let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if msg["event"] == "gesture_triggered" {
+                    break msg;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(event["detail"], "swipe_right");
+        assert_eq!(event["connected"], false);
+        assert_eq!(hub.current_hands().hands.len(), 1);
+        task.abort();
     }
 }
