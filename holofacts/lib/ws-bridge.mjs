@@ -1,8 +1,10 @@
-// Zero-dependency RFC 6455 WebSocket server + xreal-sense Unix socket bridge.
+// Zero-dependency RFC 6455 WebSocket server + Holos Unix socket bridge.
 // Runs ONLY while `holofact-view` is active (zero idle overhead when closed).
 
 import crypto from "node:crypto";
+import fs from "node:fs";
 import net from "node:net";
+import path from "node:path";
 
 const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -79,12 +81,14 @@ export class WsFrameDecoder {
   }
 }
 
-export function defaultSenseSocketPath() {
-  const rt = process.env.XDG_RUNTIME_DIR;
-  if (rt) return `${rt}/xreal-sense.sock`;
+export function resolveHolosSocketPath(runtimeDir = process.env.XDG_RUNTIME_DIR) {
   const uid = typeof process.getuid === "function" ? process.getuid() : 1000;
-  return `/run/user/${uid}/xreal-sense.sock`;
+  const dir = runtimeDir || `/run/user/${uid}`;
+  const holos = path.join(dir, "holos.sock");
+  return fs.existsSync(holos) ? holos : path.join(dir, "xreal-sense.sock");
 }
+
+export const defaultSenseSocketPath = resolveHolosSocketPath;
 
 export function compactSenseMessage(rawObj) {
   if (!rawObj || typeof rawObj !== "object") return null;
@@ -94,7 +98,7 @@ export function compactSenseMessage(rawObj) {
       event: rawObj.event || "unknown",
       connected: !!rawObj.connected,
       worn: rawObj.worn ?? null,
-      ts: rawObj.ts_ms || Date.now(),
+      ts: rawObj.ts_ms ?? Date.now(),
     };
   }
   if (rawObj.type === "state") {
@@ -107,18 +111,59 @@ export function compactSenseMessage(rawObj) {
       quat: Array.isArray(pose?.quat) ? pose.quat : [1, 0, 0, 0],
       rel: rel ? [rel.yaw || 0, rel.pitch || 0, rel.roll || 0] : [0, 0, 0],
       gyro: Array.isArray(pose?.gyro_rad_s) ? pose.gyro_rad_s : [0, 0, 0],
-      ts: rawObj.ts_ms || Date.now(),
+      ts: rawObj.ts_ms ?? Date.now(),
     };
   }
   return null;
 }
 
+export function compactHandsMessage(rawObj) {
+  const h = rawObj?.hands;
+  if (rawObj?.type !== "state" || !h || typeof h !== "object" || Array.isArray(h)) return null;
+  return {
+    type: "hands",
+    enabled: h.enabled === true,
+    active: h.active === true,
+    mode: h.mode ?? "desktop",
+    fps: Number.isFinite(h.fps) ? h.fps : 0,
+    sleeping: !!h.sleeping,
+    hands: Array.isArray(h.hands) ? h.hands : [],
+    gesture: h.gesture ?? null,
+    ts: rawObj.ts_ms ?? Date.now(),
+  };
+}
+
+// A subscription may occupy its connection until EOF. Send control lines on
+// short-lived connections, including when recovering a previous viewer session.
+export function sendHandsCommand(settings, sockPath = resolveHolosSocketPath()) {
+  const cmd = { cmd: "hands_set" };
+  if (typeof settings.enabled === "boolean") cmd.enabled = settings.enabled;
+  if (["desktop", "spatial"].includes(settings.mode)) cmd.mode = settings.mode;
+  if (cmd.enabled === undefined && !cmd.mode) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const socket = net.createConnection(sockPath);
+    const finish = (ok) => {
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(1000, () => finish(false));
+    socket.on("error", () => finish(false));
+    socket.once("connect", () => socket.end(JSON.stringify(cmd) + "\n", () => finish(true)));
+  });
+}
+
 export class SenseWsBridge {
   constructor(options = {}) {
-    this.sockPath = options.sockPath || defaultSenseSocketPath();
+    this.sockPath = options.sockPath;
     this.token = options.token || "";
     this.rateHz = options.rateHz || 60;
     this.enabled = options.enabled !== false;
+    this.headTrack = options.headTrack !== false;
+    this.autoSpatialHands = !!options.autoSpatialHands;
+    this.enableHands = !!options.enableHands;
+    this.onHandsOverride = options.onHandsOverride;
+    this.restoreHands = null;
+    this.handsWrite = Promise.resolve();
     this.onCloseCommand = options.onCloseCommand || null;
 
     this.clients = new Set();
@@ -127,6 +172,7 @@ export class SenseWsBridge {
     this.reconnectTimer = null;
     this.stopped = false;
     this.lastPoseJson = null;
+    this.lastHandsJson = null;
     this.screenJson = null;
   }
 
@@ -142,16 +188,42 @@ export class SenseWsBridge {
     this._connectSense();
   }
 
+  _setHands(settings) {
+    const socketPath = this.sockPath || resolveHolosSocketPath();
+    this.handsWrite = this.handsWrite.then(() => sendHandsCommand(settings, socketPath));
+    return this.handsWrite;
+  }
+
+  _useSpatialHands(h) {
+    if (this.restoreHands || this.stopped || typeof h.enabled !== "boolean") return;
+    // --hands is a launch request. Respect a subsequent manual disable.
+    const requested = this.enableHands;
+    this.enableHands = false;
+    if (requested && !h.enabled) {
+      this.restoreHands = { enabled: false, mode: h.mode };
+    } else if ((requested || this.autoSpatialHands) && h.enabled && h.mode === "desktop") {
+      // Only restore mode. Never re-enable tracking if the user disabled it mid-session.
+      this.restoreHands = { mode: "desktop" };
+    } else {
+      return;
+    }
+    this.onHandsOverride?.(this.restoreHands);
+    this._setHands(h.enabled ? { mode: "spatial" } : { enabled: true, mode: "spatial" });
+  }
+
   _connectSense() {
     if (this.stopped || !this.enabled || this.senseSock) return;
-    const sock = net.createConnection(this.sockPath);
+    const sock = net.createConnection(this.sockPath || resolveHolosSocketPath());
     this.senseSock = sock;
     this.senseBuf = "";
 
     sock.on("connect", () => {
       try {
         sock.write(
-          JSON.stringify({ cmd: "subscribe", rate_hz: this.rateHz, events_only: false }) + "\n"
+          JSON.stringify({
+            cmd: "subscribe", rate_hz: this.rateHz, events_only: false,
+            topics: ["pose", "hands", "gestures"],
+          }) + "\n"
         );
       } catch {}
     });
@@ -166,10 +238,16 @@ export class SenseWsBridge {
         try {
           const parsed = JSON.parse(line);
           const compact = compactSenseMessage(parsed);
-          if (compact) {
+          if (compact && (this.headTrack || compact.type !== "pose")) {
             const json = JSON.stringify(compact);
             if (compact.type === "pose") this.lastPoseJson = json;
             this.broadcast(json);
+          }
+          const hands = compactHandsMessage(parsed);
+          if (hands) {
+            this.lastHandsJson = JSON.stringify(hands);
+            this.broadcast(this.lastHandsJson);
+            this._useSpatialHands(parsed.hands);
           }
         } catch {
           // Ignore partial or malformed lines
@@ -180,6 +258,10 @@ export class SenseWsBridge {
     const scheduleReconnect = () => {
       if (this.senseSock === sock) {
         this.senseSock = null;
+        if (this.lastHandsJson) {
+          this.lastHandsJson = null;
+          this.broadcast(JSON.stringify(compactHandsMessage({ type: "state", hands: {} })));
+        }
       }
       if (!this.stopped && !this.reconnectTimer) {
         this.reconnectTimer = setTimeout(() => {
@@ -248,7 +330,7 @@ export class SenseWsBridge {
     socket.setNoDelay(true);
     this.clients.add(socket);
 
-    for (const json of [this.screenJson, this.lastPoseJson]) {
+    for (const json of [this.screenJson, this.lastPoseJson, this.lastHandsJson]) {
       if (!json) continue;
       try {
         socket.write(encodeWsFrame(json));
@@ -274,6 +356,8 @@ export class SenseWsBridge {
             this.sendSenseCommand("recenter");
           } else if (msg.cmd === "recalibrate") {
             this.sendSenseCommand("recalibrate");
+          } else if (msg.cmd === "hands_set" && !this.stopped) {
+            this._setHands(msg);
           } else if (msg.cmd === "close") {
             this.onCloseCommand?.();
           }
@@ -306,7 +390,9 @@ export class SenseWsBridge {
   }
 
   stop() {
+    if (this.stopped) return this.handsWrite;
     this.stopped = true;
+    if (this.restoreHands) this._setHands(this.restoreHands);
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -324,5 +410,6 @@ export class SenseWsBridge {
       } catch {}
     }
     this.clients.clear();
+    return this.handsWrite;
   }
 }

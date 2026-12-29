@@ -1,13 +1,13 @@
-# `xreal-panel`, the control panel, on Rune (https://github.com/anomalyco/rune).
+# `holos-panel`, the control panel, on Rune (https://github.com/anomalyco/rune).
 #
 # Its own workspace on purpose: the daemon's build and lockfile never see the UI framework.
 [workspace]
 
 [package]
-name = "xreal-panel"
+name = "holos-panel"
 version = "0.2.0"
 edition = "2024"
-description = "Control panel for XREAL 1S glasses and xreal-sense"
+description = "Control panel for Holos multi-brand AR glasses and hand tracking"
 license = "MIT"
 
 [features]

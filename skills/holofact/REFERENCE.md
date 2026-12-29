@@ -17,7 +17,7 @@
       fov: 40,                   // vertical FOV (deg)
       bloom: true,               // seam-safe per-eye UnrealBloomPass (bundled offline)
       bloomStrength: 0.42,
-      headParallax: 0.35,        // 0..1 peek-around amplitude from xreal-sense WS
+      headParallax: 0.35,        // 0..1 peek-around amplitude from Holos WS
       headMode: "spring",        // "spring" (drift-free default) | "anchor"
       monoHeight: 430,           // inline T3 Code html_render height (px)
       steps: [
@@ -52,6 +52,7 @@
 ### Controller Methods
 - `hf.addCard(opts)` → `{ mesh, texture, canvas, update(patch), setVisible(bool), dispose() }`
 - `hf.onFrame(fn)`
+- `hf.onHands(fn)` → unsubscribe function
 - `hf.goToStep(idx, instant?)` / `hf.nextStep()` / `hf.prevStep()`
 - `hf.setDepthGain(0.0..1.5)` / `hf.setMode("sbs"|"mono"|"anaglyph"|"tb")`
 - `hf.togglePause()` / `hf.toggleHeadTrack()` / `hf.recenter()`
@@ -85,9 +86,35 @@
 
 ---
 
+## Holos spatial input for both formats
+
+The instance returned by `Holofact.volumetric(...)` or `HolofactLayers.mount(...)` supports `hf.onHands(fn)`. For auto-mounted layers, use `window.__HOLOFACT_INSTANCE__` after the module mounts. Call the returned function to unsubscribe. Disposing the instance clears its subscriptions.
+
+```js
+const unsubscribe = hf.onHands(({ active, sleeping, hands, gesture }) => {
+  if (!active || sleeping || !hands.length || !gesture?.active) return;
+  if (gesture.kind === "wrist_dial") {
+    // Apply gesture.roll_delta_deg to an author-defined control.
+  }
+});
+```
+
+Each frame has `type: "hands"`, `enabled`, `active`, `mode`, `fps`, `sleeping`, `hands`, `gesture` and `ts` (milliseconds). A detected hand includes 21 `[x, y, z]` landmarks, handedness, confidence, palm and pinch data. Expect empty hand lists and a missing or inactive gesture when tracking stops.
+
+| Spatial gesture | Built-in behavior |
+| --- | --- |
+| `pinch_drag` | Damped orbit for Type A, temporary parallax peek for Type B |
+| `two_hand_zoom`, `two_hand_explode` | Type A camera zoom |
+| `swipe_left`, `swipe_right` | Previous or next step, with a 600 ms cooldown |
+
+Use `gameMode: true` for Type A games that interpret raw frames themselves. The runtime keeps the cyan hand ghost at zero parallax and hides it when detection ends. No gesture mapping runs in a standalone inline preview.
+
 ## `holofact-view` CLI Cheatsheet
 
 ```bash
+holos glasses status                             # Check the glasses
+holofact-view --hands <file.html>                # Temporarily enable spatial hand tracking
+holofact-view --hands --no-head-track <file.html> # Hands without head parallax
 holofact-view <file.html>                        # Full-SBS 3840x1080 on DP-1, Esc restores 2D
 holofact-view <file.html> --clear                # Same, temporarily switching lenses to Clear AR glass
 holofact-view <file.html> --mode mono            # Local desktop Mono preview (no DP switch)
@@ -96,3 +123,6 @@ holofact-view --audit <file.html> --all-steps    # Headless GPU Chrome optical +
 holofact-view --pack <file.html> --out out.html  # Single-file HTML ready for T3 Code html_render
 holofact-view --recover                          # Restore display if an earlier session was SIGKILLed
 ```
+
+
+Without `--hands`, the viewer leaves disabled tracking off and temporarily switches an enabled desktop tracker to spatial mode. The viewer restores changes on exit. For interrupted display sessions, `--recover` also applies the saved hand settings. The viewer prefers `holos` and `holos-display` with legacy CLI fallbacks. Hand input requires Holos IPC v2.

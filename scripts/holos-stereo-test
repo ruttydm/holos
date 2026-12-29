@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Safe Full-SBS (3840x1080) live stereo proof launcher for Holos-supported AR glasses.
+# Keeps laptop screen awake as a safety monitor, switches glasses to 3D SBS,
+# runs `holos-parallax --stereo-test` on the AR display (LayerOverlay), and ALWAYS
+# reverts back to 2D on exit or interrupt.
+
+TIMEOUT_SECS="${1:-180}"
+LAPTOP_WAS_OFF=$(hyprctl monitors -j | python3 -c 'import sys,json; ms=json.load(sys.stdin); print("0" if any(m["name"]=="eDP-1" for m in ms) else "1")')
+
+glasses_output() {
+  hyprctl monitors -j | python3 -c 'import sys,json,re; ms=json.load(sys.stdin); print(next((m["name"] for m in ms if re.search(r"XREAL|Nreal|VITURE|Rokid|RayNeo", m.get("description",""), re.I)), "DP-1"))'
+}
+
+revert() {
+  echo "[holos-stereo-test] Reverting glasses back to 2D..."
+  for i in 1 2 3 4 5; do
+    if holos glasses set mode-3d off >/dev/null 2>&1; then
+      echo "[holos-stereo-test] mode_3d=off acknowledged (attempt $i)"
+      break
+    fi
+    sleep 1
+  done
+  sleep 4
+  if [ "$LAPTOP_WAS_OFF" = "1" ]; then
+    HAS_AR=$(hyprctl monitors -j | python3 -c 'import sys,json,re; ms=json.load(sys.stdin); print("1" if any(re.search(r"XREAL|Nreal|VITURE|Rokid|RayNeo", m.get("description",""), re.I) and m.get("width",0)>0 for m in ms) else "0")')
+    if [ "$HAS_AR" = "1" ]; then
+      holos-display laptop off >/dev/null 2>&1 || true
+    fi
+  fi
+  echo "[holos-stereo-test] Restored 2D mode."
+}
+trap revert EXIT INT TERM
+
+echo "[holos-stereo-test] Ensuring laptop safety display is on..."
+holos-display laptop on >/dev/null 2>&1 || true
+sleep 0.5
+
+echo "[holos-stereo-test] Switching AR glasses to Full-SBS 3D (3840x1080@60Hz)..."
+holos glasses set mode-3d on >/dev/null
+
+echo "[holos-stereo-test] Waiting for AR output to lock 3840x1080..."
+READY=0
+for _ in $(seq 1 20); do
+  if hyprctl monitors -j | python3 -c 'import sys,json,re; ms=json.load(sys.stdin); sys.exit(0 if any(re.search(r"XREAL|Nreal|VITURE|Rokid|RayNeo", m.get("description",""), re.I) and m.get("width",0)>=3840 for m in ms) else 1)'; then
+    READY=1
+    break
+  fi
+  sleep 0.4
+done
+
+if [ "$READY" != "1" ]; then
+  echo "[holos-stereo-test] ERROR: AR display did not negotiate 3840x1080 within 8s; reverting." >&2
+  exit 1
+fi
+
+sleep 0.6
+OUT="$(glasses_output)"
+hyprctl dispatch focusmonitor "$OUT" >/dev/null 2>&1 || true
+
+echo "[holos-stereo-test] Launching Full-SBS stereo overlay on $OUT (Esc/Q to exit, auto-exit ${TIMEOUT_SECS}s)..."
+holos-parallax --stereo-test --timeout "$TIMEOUT_SECS"

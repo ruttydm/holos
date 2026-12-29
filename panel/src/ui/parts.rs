@@ -92,6 +92,11 @@ fn switch(l: &Look, on: bool) -> El {
         )
 }
 
+/// Something with a state of its own, and at the end what can be done about it.
+pub fn told(l: &Look, key: &str, title: &str, note: &str, end: Option<El>) -> El {
+    bare_row(key).child(name(l, title, note)).children(end)
+}
+
 /// A setting that is one of a few. The mark glides to the chosen one; nothing is marked while it isn't known.
 pub fn choice<V: PartialEq + Clone + 'static>(
     l: &Look,

@@ -1,10 +1,13 @@
-//! What is drawn rather than written: the view through the glasses, the parallax styles and the
-//! horizon. All of it takes its colours from the theme.
+//! What is drawn rather than written: the view through the glasses, the parallax styles, the
+//! horizon and the hands. All of it takes its colours from the theme.
 
-use rune::{Color, El, LineCap, Path, Shape, ShapeGradient, Spring, canvas_with, col, el, row, text};
+use rune::{
+    Color, El, LineCap, Path, Shape, ShapeGradient, Spring, StrokeStyle, canvas_with, col, el, icon, row, text,
+};
 
-use crate::model::{COLOR_STANDARD, Glasses, Pose, Style};
-use crate::theme::{GLIDE, LABEL, Look, digits};
+use super::icons;
+use crate::model::{COLOR_STANDARD, GestureState, Glasses, Hands, Pose, Style, TrackedHand};
+use crate::theme::{GLIDE, LABEL, Look, NOTE, STRONG, digits};
 
 /// Fills its parent, under what comes after it.
 fn behind(e: El) -> El {
@@ -70,7 +73,7 @@ fn landscape(l: &Look) -> El {
 }
 
 /// The world, the lenses that darken it, and the screen that hangs in front of it.
-pub fn view_through(l: &Look, g: &Glasses, resolution: Option<String>) -> El {
+pub fn view_through(l: &Look, g: &Glasses, resolution: Option<String>, badge: Option<String>) -> El {
     let shade = match g.dimmer.as_deref() {
         Some("theater") => 0.90,
         Some("shade") => 0.58,
@@ -115,18 +118,21 @@ pub fn view_through(l: &Look, g: &Glasses, resolution: Option<String>) -> El {
                 .motion(Spring::new(0.5, 0.0)),
         )
         .child(hung);
+    let label = |key: &'static str, told: String| {
+        row()
+            .key(key)
+            .h(20.0)
+            .px(8.0)
+            .items_center()
+            .radius(6.0)
+            .fill(Color::BLACK.alpha(0.5))
+            .child(text(told).key("text").font(digits(LABEL)).color(Color::WHITE.alpha(0.92)))
+    };
+    if let Some(b) = badge {
+        stage = stage.child(label("badge", b).pin(Some(8.0), None, None, Some(8.0)));
+    }
     if let Some(r) = resolution {
-        stage = stage.child(
-            row()
-                .key("resolution")
-                .pin(None, None, Some(8.0), Some(8.0))
-                .h(20.0)
-                .px(8.0)
-                .items_center()
-                .radius(6.0)
-                .fill(Color::BLACK.alpha(0.5))
-                .child(text(r).key("text").font(digits(LABEL)).color(Color::WHITE.alpha(0.92))),
-        );
+        stage = stage.child(label("resolution", r).pin(None, None, Some(8.0), Some(8.0)));
     }
     stage
 }
@@ -306,4 +312,198 @@ pub fn horizon(l: &Look, pose: Option<&Pose>) -> El {
                 .absolute(at((D + 26.0) / 2.0), up((D + 26.0) / 2.0))
                 .motion(quick)
         }))
+}
+
+/// How the 21 joints of a hand hang together: five fingers from the wrist, and the palm across.
+const BONES: [&[usize]; 6] = [
+    &[0, 1, 2, 3, 4],
+    &[0, 5, 6, 7, 8],
+    &[0, 9, 10, 11, 12],
+    &[0, 13, 14, 15, 16],
+    &[0, 17, 18, 19, 20],
+    &[5, 9, 13, 17],
+];
+const FINGERTIPS: [usize; 5] = [4, 8, 12, 16, 20];
+const HANDS_HEIGHT: f32 = 236.0;
+
+/// Where the camera's picture lies in the view: as high as it, in the middle, never stretched.
+fn picture_in([w, h]: [f32; 2]) -> [f32; 4] {
+    let wide = (h * 4.0 / 3.0).min(w);
+    [(w - wide) / 2.0, 0.0, wide, h]
+}
+
+fn point_in(size: [f32; 2], [x, y]: [f32; 2]) -> [f32; 2] {
+    let [left, top, wide, high] = picture_in(size);
+    [left + x.clamp(0.0, 1.0) * wide, top + y.clamp(0.0, 1.0) * high]
+}
+
+/// The joints of a hand in the view. `None` if the daemon sent another number of them.
+pub fn joints(hand: &TrackedHand, size: [f32; 2]) -> Option<[[f32; 2]; 21]> {
+    let all: &[[f32; 3]; 21] = hand.landmarks.as_slice().try_into().ok()?;
+    Some(all.map(|[x, y, _]| point_in(size, [x, y])))
+}
+
+fn dot(s: Shape, [x, y]: [f32; 2], r: f32, color: Color) -> Shape {
+    s.rounded_rect([x - r, y - r, 2.0 * r, 2.0 * r], r, color)
+}
+
+/// Clockwise from the top.
+fn ring(s: Shape, center: [f32; 2], r: f32, share: f32, width: f32, color: Color) -> Shape {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+    s.stroke_path(&Path::arc(center, r, -FRAC_PI_2, share * TAU - FRAC_PI_2), width, LineCap::Round, color)
+}
+
+fn skeleton(l: &Look, hand: &TrackedHand) -> El {
+    // Solid, since see-through bones would show where they cross.
+    let (bone, core) = (l.page.mix(l.accent, 0.55), l.accent.mix(l.ink, 0.35));
+    let (glow, pinch) = (l.accent.alpha(0.20), l.warn);
+    let (key, hand) = (format!("hand-{}", hand.id), hand.clone());
+    let drawn = canvas_with(move |size, _| {
+        let Some(at) = joints(&hand, size) else { return Shape::new() };
+        let mut s = Shape::new();
+        for bones in BONES {
+            s = s.stroke(bones.iter().map(|i| at[*i]).collect::<Vec<_>>(), 2.0, bone);
+        }
+        for (i, joint) in at.into_iter().enumerate() {
+            let r = if FINGERTIPS.contains(&i) { 3.4 } else { 2.4 };
+            s = dot(dot(s, joint, r + 3.6, glow), joint, r, core);
+        }
+        if hand.pinched {
+            let (thumb, index) = (at[4], at[8]);
+            let middle = [(thumb[0] + index[0]) / 2.0, (thumb[1] + index[1]) / 2.0];
+            let r = (thumb[0] - index[0]).hypot(thumb[1] - index[1]) / 2.0 + 9.0;
+            s = ring(dot(s, middle, r, pinch.alpha(0.16)), middle, r, 1.0, 2.0, pinch);
+        }
+        s
+    });
+    behind(drawn).key(key).a11y_hidden()
+}
+
+/// Where a finger points, and how long it still has to stay there.
+fn cursor(l: &Look, g: &GestureState) -> El {
+    let (at, share) = (g.cursor, g.dwell_progress.clamp(0.0, 1.0));
+    let (core, rest, done) = (l.ink, l.ink.alpha(0.22), l.good);
+    let drawn = canvas_with(move |size, _| {
+        let at = point_in(size, at);
+        let s = ring(dot(Shape::new(), at, 3.0, core), at, 13.0, 1.0, 2.5, rest);
+        if share > 0.0 { ring(s, at, 13.0, share, 2.5, done) } else { s }
+    });
+    behind(drawn).key("cursor").a11y_hidden()
+}
+
+/// Below this line hands are typing, and mean nothing by it.
+fn keyboard_guard(l: &Look, y: f32) -> El {
+    let (zone, line) = (l.ink.alpha(0.045), l.ink.alpha(0.34));
+    let drawn = canvas_with(move |[w, h], _| {
+        let y = y * h;
+        let dashes = StrokeStyle::new().with_cap(LineCap::Butt).with_dash_array([5.0, 5.0]);
+        Shape::new().rect([0.0, y, w, h - y], zone).stroke_styled([[0.0, y], [w, y]], false, 1.0, dashes, line)
+    });
+    behind(el().key("guard").a11y_hidden()).child(behind(drawn).key("line")).child(
+        text("Keyboard guard")
+            .key("label")
+            .font(NOTE)
+            .color(l.muted)
+            .absolute(12.0, (y * HANDS_HEIGHT - 18.0).max(0.0)),
+    )
+}
+
+/// What the camera makes of the hands before it: their joints, never the picture. `guard` is how
+/// far down it they count.
+pub fn hands_view(l: &Look, on: bool, hands: Option<&Hands>, guard: Option<f32>) -> El {
+    let nothing = Hands::default();
+    let h = hands.filter(|_| on).unwrap_or(&nothing);
+    let broken = h.error.is_some();
+    let seen = if broken { &[][..] } else { &h.hands[..] };
+    let gesture = h.gesture.name().filter(|_| !seen.is_empty());
+
+    let state = if !on {
+        "Camera off · Private"
+    } else if broken {
+        "The camera isn't running"
+    } else if !h.active {
+        "Starting the camera"
+    } else if guard.is_some() {
+        "Raise a hand above the keyboard guard"
+    } else {
+        "Raise a hand in front of the camera"
+    };
+    let label = match (seen.len(), &gesture) {
+        (0, _) => state.to_owned(),
+        (1, None) => "One hand".into(),
+        (n, None) => format!("{n} hands"),
+        (1, Some(g)) => format!("One hand: {g}"),
+        (n, Some(g)) => format!("{n} hands: {g}"),
+    };
+
+    let (speck, corner) = (l.ink.alpha(0.07), l.ink.alpha(if on { 0.26 } else { 0.12 }));
+    let ground = canvas_with(move |size, _| {
+        const STEP: f32 = 20.0;
+        let [w, h] = size;
+        let mut s = Shape::new();
+        for row in 0..(h / STEP) as usize + 1 {
+            for column in 0..(w / STEP) as usize + 1 {
+                s = dot(s, [(column as f32 + 0.5) * STEP, (row as f32 + 0.5) * STEP], 0.8, speck);
+            }
+        }
+        // The corners of what the camera sees.
+        let [left, top, wide, high] = picture_in(size);
+        for (x, inward) in [(left + 8.0, 12.0), (left + wide - 8.0, -12.0)] {
+            for (y, down) in [(top + 8.0, 12.0), (top + high - 8.0, -12.0)] {
+                s = s.stroke([[x + inward, y], [x, y], [x, y + down]], 1.25, corner);
+            }
+        }
+        s
+    });
+    let mut view = el()
+        .key("hands-view")
+        .role("img")
+        .label(label)
+        .h(HANDS_HEIGHT)
+        .w_full()
+        .center()
+        .radius(11.0)
+        .clip_rounded(11.0)
+        .fill(l.card)
+        .child(behind(ground).key("ground").a11y_hidden())
+        .children(guard.map(|y| keyboard_guard(l, y).opacity(if on { 1.0 } else { 0.5 })));
+
+    if seen.is_empty() {
+        let (picture, light) = if broken { (&icons::WARNING, l.warn) } else { (&icons::HANDS, l.muted) };
+        let words = col()
+            .key("empty")
+            .a11y_hidden()
+            .items_center()
+            .gap(8.0)
+            .px(16.0)
+            .child(icon(picture, 26.0).key("icon").color(light))
+            .child(text(state).key("words").font(STRONG).color(l.ink).align(rune::Align::Center).wrap())
+            .children((!on).then(|| {
+                let note = "Nothing is watching until you turn it on.";
+                text(note).key("note").font(NOTE).color(l.muted).align(rune::Align::Center).wrap()
+            }));
+        view = view.child(words);
+    }
+    for hand in seen {
+        let typing = guard.is_some_and(|y| hand.palm_center[1] > y);
+        view = view.child(skeleton(l, hand).opacity(if typing { 0.35 } else { 1.0 }));
+    }
+    let points = h.gesture.kind == "point_dwell" || h.gesture.dwell_progress > 0.0;
+    view = view.children((!seen.is_empty() && points).then(|| cursor(l, &h.gesture)));
+
+    let pill = |key: &'static str, fill: Color| {
+        row().key(key).a11y_hidden().h(22.0).px(9.0).gap(7.0).items_center().radius(7.0).fill(fill)
+    };
+    if on && !broken && h.active {
+        let (words, light) = if h.sleeping { ("Sleeping", l.warn) } else { ("Live", l.good) };
+        let status = pill("status", l.page.mix(l.ink, 0.10))
+            .child(el().key("light").size(6.0, 6.0).radius(3.0).fill(light))
+            .child(text(format!("{words} · {:.0} fps", h.fps)).key("text").font(digits(LABEL)).color(l.ink));
+        view = view.child(status.pin(Some(10.0), Some(10.0), None, None));
+    }
+    view.children(gesture.map(|name| {
+        pill("gesture", l.page.mix(l.accent, if h.gesture.active { 0.34 } else { 0.16 }))
+            .child(text(name).key("text").font(LABEL).color(l.ink))
+            .pin(None, Some(10.0), Some(10.0), None)
+    }))
 }

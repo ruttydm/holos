@@ -1,0 +1,15 @@
+[Unit]
+Description=Holos unified AR glasses, hand-gesture, and spatial daemon
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/holos daemon
+# Idle at 0% CPU and ~3 MB RSS when glasses are unplugged and hand tracking is off.
+# Headroom covers optional camera hand tracking (MediaPipe ONNX) and parallax layer.
+MemoryMax=768M
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=graphical-session.target

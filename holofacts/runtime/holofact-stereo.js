@@ -13,12 +13,14 @@ import {
   HeadTrackerClient,
   HolofactHud,
   attachIdleCursorHider,
+  bindHandGestures,
   bindHolofactKeys,
   clamp,
   cycleViewMode,
   detectInitialMode,
   ensureHolofactStyles,
   formatModeLabel,
+  handDelta,
   isStereoFullscreenMode,
   notifyHolofactReady,
   pxPerDeg,
@@ -28,6 +30,19 @@ import {
 // ---------------------------------------------------------------------------
 // Pure stereo math & optical audit helpers (directly unit-testable in Node)
 // ---------------------------------------------------------------------------
+
+// Only change targets. The camera's existing 140 ms exponential damping
+// carries motion smoothly between tracking samples and after release.
+export function applyHandOrbit(orbit, gesture) {
+  const [dx, dy, dz] = Array.isArray(gesture?.delta) ? gesture.delta : [];
+  if (gesture?.kind === "pinch_drag") {
+    orbit.targetTheta -= handDelta(dx) * 5;
+    orbit.targetPhi = clamp(orbit.targetPhi - handDelta(dy) * 3.5, 0.22, Math.PI - 0.22);
+  } else if (gesture?.kind === "two_hand_zoom" || gesture?.kind === "two_hand_explode") {
+    const spread = handDelta(dz || dx);
+    if (spread) orbit.targetRadius = clamp(orbit.targetRadius * Math.exp(-spread * 3), 0.9, 18);
+  }
+}
 
 /**
  * Compute parallel off-axis asymmetric frustums for Left and Right eyes.
@@ -650,7 +665,6 @@ class VolumetricHolofact {
       enabled: this.headParallax > 0 && options.headTrack !== false,
       headMode: options.headMode || "spring",
     });
-    this.headTracker.start();
 
     this.hud = new HolofactHud(this.rootEl, {
       title: this.title,
@@ -664,6 +678,9 @@ class VolumetricHolofact {
         else if (act === "step") this.goToStep(val);
       },
     });
+
+    bindHandGestures(this, (gesture) => applyHandOrbit(this.orbit, gesture));
+    this.headTracker.start();
 
     this._unbindKeys = bindHolofactKeys(
       {
@@ -887,6 +904,10 @@ class VolumetricHolofact {
       this.frameCallbacks.push(fn);
     }
     return this;
+  }
+
+  onHands(fn) {
+    return this.headTracker.onHands(fn);
   }
 
   goToStep(idx, instant = false) {

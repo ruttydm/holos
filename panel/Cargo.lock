@@ -51,6 +51,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "holos-panel"
+version = "0.2.0"
+dependencies = [
+ "inotify",
+ "rune",
+ "rune-kit",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "inotify"
 version = "0.11.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1043,17 +1054,6 @@ checksum = "d7d179596ff5ec0f6de4db64d54011bde6289cc49603d3a6e4ce3f329207ab88"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "xreal-panel"
-version = "0.2.0"
-dependencies = [
- "inotify",
- "rune",
- "rune-kit",
- "serde",
- "serde_json",
 ]
 
 [[package]]

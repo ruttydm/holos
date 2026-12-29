@@ -11,6 +11,8 @@ use rune_kit::ScrollBar;
 use crate::state::{State, Tab};
 use crate::theme::{BODY, GLIDE, LABEL, NOTE, STRONG, TITLE};
 use parts::{OUT_OF_REACH, icon_button};
+#[cfg(test)]
+pub use scenery::joints;
 
 const GUTTER: f32 = 6.0;
 const SIDEBAR: f32 = 178.0;
@@ -29,6 +31,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     let page = match s.tab {
         Tab::Glasses => pages::glasses(s),
+        Tab::Hands => pages::hands(s),
         Tab::Desktop => pages::desktop(s),
         Tab::Profiles => pages::profiles(s),
         Tab::Automation => pages::automation(s),
@@ -106,7 +109,7 @@ fn sidebar(s: &State, narrow: bool) -> El {
     })
 }
 
-/// How the glasses are, in one word, and the colour of the light beside it.
+/// How the glasses are, or the hands without them, in one word, and the colour of the light beside it.
 fn status(s: &State) -> (&'static str, Color) {
     let l = &s.look;
     match &s.live {
@@ -117,6 +120,12 @@ fn status(s: &State) -> (&'static str, Color) {
             "not_worn" => ("Not worn", l.warn),
             _ => ("Connected", l.good),
         },
+        // Without glasses it is about the hands.
+        _ if s.camera_on() == Some(true) => match s.hands().is_some_and(|h| h.error.is_some()) {
+            true => ("Hands not working", l.warn),
+            false => ("Hands active", l.good),
+        },
+        Some(live) if live.hands.is_some() => ("Standalone", l.muted),
         Some(_) => ("Not connected", l.muted),
     }
 }
@@ -146,10 +155,12 @@ fn identity(s: &State, narrow: bool) -> El {
         )
 }
 
+/// What the panel is about now: the glasses, or Holos by itself.
 pub fn product(s: &State) -> String {
     let told = s.glasses.as_ref().and_then(|g| g.product_name.clone());
     let device = || s.live.as_ref()?.device.as_ref()?.product.clone();
-    told.or_else(device).unwrap_or_else(|| "XREAL glasses".into())
+    let unnamed = || if s.has_glasses() { "AR glasses" } else { "Holos" }.to_owned();
+    told.or_else(device).filter(|_| s.has_glasses()).unwrap_or_else(unnamed)
 }
 
 fn tabs(s: &State, narrow: bool) -> El {
@@ -162,6 +173,7 @@ fn tabs(s: &State, narrow: bool) -> El {
         let is = tab == s.tab;
         let picture: &'static Icon = match tab {
             Tab::Glasses => &icons::GLASSES,
+            Tab::Hands => &icons::HANDS,
             Tab::Desktop => &icons::DESKTOP,
             Tab::Profiles => &icons::PROFILES,
             Tab::Automation => &icons::AUTOMATION,

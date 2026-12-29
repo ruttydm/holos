@@ -1,23 +1,27 @@
-//! Main `xreal-sense` background daemon loop.
+//! Main `holos` background daemon loop.
 //!
-//! Lifecycle:
-//! - Binds `$XDG_RUNTIME_DIR/xreal-sense.sock` immediately (even when glasses are unplugged).
-//! - Parks on Linux `NETLINK_ROUTE` with zero CPU when no XREAL USB Ethernet link is present.
-//! - On plug-in, discovers the link by USB vendor `3318`, connects TCP to port `52998`
-//!   (preferring `cdc_ncm`, falling back to `cdc_ether`), decodes IMU/Mag frames, updates
-//!   Madgwick sensor fusion and worn state, broadcasts JSON lines, and triggers configured
-//!   take-off / put-on desktop actions.
-//! - On unplug, cleanly resets state without firing a false take-off lock, then returns to idle.
+//! Unified lifecycle:
+//! - Binds `$XDG_RUNTIME_DIR/holos.sock` (plus compat symlink `xreal-sense.sock`).
+//! - Runs standalone camera hand tracking (`HandsManager`) completely independently of AR glasses
+//!   so laptop hand gestures work with zero glasses attached (0% CPU / camera off by default).
+//! - Parks on Linux `NETLINK_ROUTE` + `NETLINK_KOBJECT_UEVENT` with zero CPU when no AR glasses
+//!   are connected and hand tracking is off.
+//! - Supports BOTH XREAL X1-series TCP glasses (`xreal_x1`) AND multi-brand USB HID glasses
+//!   (`xreal_air`, `viture`, `rokid`, `rayneo`) through the same fusion, worn-detection, IPC,
+//!   and desktop action pipeline.
 
 use crate::actions::{
     AudioManager, IdleManager, ParallaxManager, run_disconnect_cleanup, run_initial_worn_actions,
     run_put_on_actions, run_take_off_actions,
 };
 use crate::config::AppConfig;
-use crate::discovery::{
-    NetlinkWatcher, XrealLink, discover_links, is_xreal_usb_net_present,
+use crate::discovery::{NetlinkWatcher, XrealLink, discover_links, is_xreal_usb_net_present};
+use crate::drivers::{
+    DetectedGlasses, UsbUeventWatcher, discover_sysfs_hid_glasses, is_any_glasses_usb_present,
+    spawn_hid_stream, xreal_x1,
 };
 use crate::fusion::{FusionConfig, SensorFusion};
+use crate::hands::{HandsManager, HandsUpdate};
 use crate::ipc::{
     DaemonControl, DeviceInfo, EventMessage, IpcHub, PROTOCOL_VERSION, PoseSnapshot, SocketGuard,
     StateMessage, bind_socket, now_unix_ms, serve_socket,
@@ -27,6 +31,7 @@ use crate::worn::{WornDetector, WornState, WornTransition};
 use std::net::{SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpSocket, TcpStream};
@@ -37,24 +42,55 @@ use tokio::time::timeout;
 pub async fn run_daemon(mut cfg: AppConfig, config_path: Option<PathBuf>) -> Result<(), String> {
     let sock_path = cfg.resolved_socket_path();
     let listener = bind_socket(&sock_path).await?;
-    let _sock_guard = SocketGuard(sock_path.clone());
+    let _sock_guard = if cfg.daemon.socket_path.is_none() {
+        SocketGuard::with_legacy_symlink(sock_path.clone(), AppConfig::legacy_socket_path())
+    } else {
+        SocketGuard {
+            primary: sock_path.clone(),
+            legacy_symlink: None,
+        }
+    };
 
     let (hub, mut ctrl_rx) = IpcHub::new(cfg.daemon.publish_hz);
     let (shut_tx, mut shut_rx) = watch::channel(false);
+    let glasses_connected = Arc::new(AtomicBool::new(false));
     let idle = Arc::new(IdleManager::new(cfg.idle.clone()));
     let audio = Arc::new(AudioManager::new(cfg.audio.clone()));
     let parallax = Arc::new(ParallaxManager::new());
     idle.cleanup_stale().await;
     parallax.cleanup_stale().await;
 
+    // Standalone + AR hand-tracking engine (starts camera ONLY if `cfg.hands.enabled == true`).
+    let (hands_mgr, mut hands_rx) = HandsManager::new(cfg.hands.clone(), glasses_connected.clone());
+    let init_hands = hands_mgr.sync_config(cfg.hands.clone()).await;
+    hub.update_hands(init_hands, false, false);
+
+    // Forward hands updates continuously into the IPC hub regardless of glasses connection.
+    let hands_hub = hub.clone();
+    let hands_connected_flag = glasses_connected.clone();
+    let mut hands_shut = shut_rx.clone();
+    let hands_forwarder = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = hands_shut.changed() => {
+                    if *hands_shut.borrow() {
+                        break;
+                    }
+                }
+                Some(upd) = hands_rx.recv() => {
+                    publish_hands_update(&hands_hub, &hands_connected_flag, upd);
+                }
+            }
+        }
+    });
+
     let server_handle = tokio::spawn(serve_socket(listener, hub.clone(), shut_rx.clone()));
 
     eprintln!(
-        "xreal-sense: listening on {} (waiting for USB vendor 3318)",
+        "holos: listening on {} (multi-brand AR glasses + standalone hand tracking ready)",
         sock_path.display()
     );
 
-    // Install graceful SIGINT / SIGTERM handler
     let shut_sig = shut_tx.clone();
     tokio::spawn(async move {
         let mut sigterm = signal(SignalKind::terminate()).ok();
@@ -71,6 +107,7 @@ pub async fn run_daemon(mut cfg: AppConfig, config_path: Option<PathBuf>) -> Res
     });
 
     let netlink = NetlinkWatcher::new();
+    let uevent = UsbUeventWatcher::new();
     let mut backoff_ms = 250u64;
 
     loop {
@@ -78,153 +115,294 @@ pub async fn run_daemon(mut cfg: AppConfig, config_path: Option<PathBuf>) -> Res
             break;
         }
 
-        // Handle any pending control commands while disconnected (especially live config reload).
         while let Ok(cmd) = ctrl_rx.try_recv() {
-            if matches!(cmd, DaemonControl::ReloadConfig) {
-                reload_config_in_place(
+            handle_control_command(
+                cmd,
+                &mut cfg,
+                config_path.as_deref(),
+                &idle,
+                &audio,
+                &parallax,
+                &hands_mgr,
+                &hub,
+                &glasses_connected,
+                None,
+                None,
+            )
+            .await;
+        }
+
+        // 1. Check XREAL X1 USB Ethernet links first.
+        let links = discover_links(cfg.daemon.imu_port);
+        if !links.is_empty() {
+            let mut connected_pair: Option<(XrealLink, TcpStream)> = None;
+            for link in links {
+                match connect_link(&link).await {
+                    Ok(stream) => {
+                        connected_pair = Some((link, stream));
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "holos: connect {}:{} via {} ({}) failed: {e}",
+                            link.peer_ip, link.port, link.interface, link.driver
+                        );
+                    }
+                }
+            }
+
+            if let Some((link, stream)) = connected_pair {
+                glasses_connected.store(true, Ordering::Relaxed);
+                eprintln!(
+                    "holos: connected to {} ({}:{}) on {} ({}) -> {}:{}",
+                    link.product,
+                    link.vendor_id,
+                    link.product_id,
+                    link.interface,
+                    link.driver,
+                    link.peer_ip,
+                    link.port
+                );
+
+                run_x1_tcp_session(
                     &mut cfg,
                     config_path.as_deref(),
+                    &link,
+                    stream,
+                    &hub,
                     &idle,
                     &audio,
                     &parallax,
-                    &hub,
-                    None,
+                    &hands_mgr,
+                    &glasses_connected,
+                    &mut ctrl_rx,
+                    &mut shut_rx,
                 )
                 .await;
+
+                glasses_connected.store(false, Ordering::Relaxed);
+                eprintln!("holos: disconnected from {}", link.interface);
+                hub.set_state(StateMessage::disconnected_with_hands(hub.current_hands()), true);
+                hub.emit_event(EventMessage::new(
+                    "disconnected",
+                    false,
+                    Some(WornState::Unknown),
+                    None,
+                    Some(link.interface),
+                ));
+
+                if !is_xreal_usb_net_present() {
+                    parallax.stop().await;
+                    let cleaned = run_disconnect_cleanup(&idle, &audio).await;
+                    if !cleaned.is_empty() {
+                        eprintln!("holos: unplug cleanup executed: {}", cleaned.join(", "));
+                    }
+                }
+
+                tokio::select! {
+                    _ = shut_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+                }
+                continue;
             }
         }
 
-        let links = discover_links(cfg.daemon.imu_port);
-        if links.is_empty() {
-            backoff_ms = 250;
-            // If the USB interface exists but NetworkManager hasn't finished DHCP yet,
-            // wake on netlink OR a short fallback check; if completely unplugged, release any
-            // lingering idle/audio ownership and park purely on netlink.
-            if is_xreal_usb_net_present() {
-                tokio::select! {
-                    _ = shut_rx.changed() => break,
-                    _ = netlink.wait_event() => {}
-                    Some(cmd) = ctrl_rx.recv() => {
-                        if matches!(cmd, DaemonControl::ReloadConfig) {
-                            reload_config_in_place(&mut cfg, config_path.as_deref(), &idle, &audio, &parallax, &hub, None).await;
-                        }
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(400)) => {}
-                }
-            } else {
+        // 2. Check multi-brand USB HID glasses (XREAL Air, VITURE, Rokid, RayNeo).
+        let hid_devs = discover_sysfs_hid_glasses();
+        if let Some(dev) = hid_devs.into_iter().next() {
+            let started = Instant::now();
+            glasses_connected.store(true, Ordering::Relaxed);
+            eprintln!(
+                "holos: connected to {} {} ({}:{}) via {}",
+                dev.brand.display_name(),
+                dev.model,
+                dev.vendor_id,
+                dev.product_id,
+                dev.driver_name
+            );
+
+            run_hid_session(
+                &mut cfg,
+                config_path.as_deref(),
+                &dev,
+                &hub,
+                &idle,
+                &audio,
+                &parallax,
+                &hands_mgr,
+                &glasses_connected,
+                &mut ctrl_rx,
+                &mut shut_rx,
+            )
+            .await;
+
+            glasses_connected.store(false, Ordering::Relaxed);
+            eprintln!("holos: disconnected from {} ({})", dev.model, dev.interface);
+            hub.set_state(StateMessage::disconnected_with_hands(hub.current_hands()), true);
+            hub.emit_event(EventMessage::new(
+                "disconnected",
+                false,
+                Some(WornState::Unknown),
+                None,
+                Some(dev.interface),
+            ));
+
+            if !is_any_glasses_usb_present() {
                 parallax.stop().await;
                 let cleaned = run_disconnect_cleanup(&idle, &audio).await;
                 if !cleaned.is_empty() {
-                    eprintln!("xreal-sense: unplug cleanup executed: {}", cleaned.join(", "));
-                }
-                tokio::select! {
-                    _ = shut_rx.changed() => break,
-                    _ = netlink.wait_event() => {}
-                    Some(cmd) = ctrl_rx.recv() => {
-                        if matches!(cmd, DaemonControl::ReloadConfig) {
-                            reload_config_in_place(&mut cfg, config_path.as_deref(), &idle, &audio, &parallax, &hub, None).await;
-                        }
-                    }
+                    eprintln!("holos: unplug cleanup executed: {}", cleaned.join(", "));
                 }
             }
-            continue;
-        }
 
-        // Attempt to connect to the preferred link first, falling back to alternates (e.g. cdc_ether).
-        let mut connected_pair: Option<(XrealLink, TcpStream)> = None;
-        for link in links {
-            match connect_link(&link).await {
-                Ok(stream) => {
-                    connected_pair = Some((link, stream));
-                    break;
-                }
-                Err(e) => {
-                    eprintln!(
-                        "xreal-sense: connect {}:{} via {} ({}) failed: {e}",
-                        link.peer_ip, link.port, link.interface, link.driver
-                    );
-                }
+            if started.elapsed() > Duration::from_secs(3) {
+                backoff_ms = 250;
             }
-        }
-
-        let Some((link, stream)) = connected_pair else {
-            // Glasses are plugged in but port isn't ready yet; short capped backoff + netlink wake.
             let wait = Duration::from_millis(backoff_ms);
             backoff_ms = (backoff_ms * 2).min(2000);
             tokio::select! {
                 _ = shut_rx.changed() => break,
-                _ = netlink.wait_event() => { backoff_ms = 250; }
+                _ = uevent.wait_event() => { backoff_ms = 250; }
                 _ = tokio::time::sleep(wait) => {}
             }
             continue;
-        };
+        }
 
-        backoff_ms = 250;
-        eprintln!(
-            "xreal-sense: connected to {} ({}:{}) on {} ({}) -> {}:{}",
-            link.product,
-            link.vendor_id,
-            link.product_id,
-            link.interface,
-            link.driver,
-            link.peer_ip,
-            link.port
-        );
-
-        run_connected_session(
-            &mut cfg,
-            config_path.as_deref(),
-            &link,
-            stream,
-            &hub,
-            &idle,
-            &audio,
-            &parallax,
-            &mut ctrl_rx,
-            &mut shut_rx,
-        )
-        .await;
-
-        eprintln!("xreal-sense: disconnected from {}", link.interface);
-        hub.set_state(StateMessage::disconnected(), true);
-        hub.emit_event(EventMessage::new(
-            "disconnected",
-            false,
-            Some(WornState::Unknown),
-            None,
-            Some(link.interface),
-        ));
-
-        // On real physical unplug, release idle inhibit, stop parallax & restore laptop speakers immediately.
-        // On a transient TCP hiccup while USB is still attached, avoid momentarily bouncing audio/parallax.
-        if !is_xreal_usb_net_present() {
+        // 3. No glasses connected: clean up lingering glasses state and park with 0% CPU.
+        if is_xreal_usb_net_present() {
+            tokio::select! {
+                _ = shut_rx.changed() => break,
+                _ = netlink.wait_event() => {}
+                _ = uevent.wait_event() => {}
+                Some(cmd) = ctrl_rx.recv() => {
+                    handle_control_command(cmd, &mut cfg, config_path.as_deref(), &idle, &audio, &parallax, &hands_mgr, &hub, &glasses_connected, None, None).await;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(400)) => {}
+            }
+        } else {
             parallax.stop().await;
             let cleaned = run_disconnect_cleanup(&idle, &audio).await;
             if !cleaned.is_empty() {
-                eprintln!("xreal-sense: unplug cleanup executed: {}", cleaned.join(", "));
+                eprintln!("holos: unplug cleanup executed: {}", cleaned.join(", "));
+            }
+            tokio::select! {
+                _ = shut_rx.changed() => break,
+                _ = netlink.wait_event() => {}
+                _ = uevent.wait_event() => {}
+                Some(cmd) = ctrl_rx.recv() => {
+                    handle_control_command(cmd, &mut cfg, config_path.as_deref(), &idle, &audio, &parallax, &hands_mgr, &hub, &glasses_connected, None, None).await;
+                }
             }
         }
-
-        // Brief pause before probing again so an intentional unplug settles cleanly.
-        tokio::select! {
-            _ = shut_rx.changed() => break,
-            _ = tokio::time::sleep(Duration::from_millis(300)) => {}
-        }
     }
 
+    hands_mgr.stop_camera().await;
     parallax.stop().await;
     if idle.release().await {
-        eprintln!("xreal-sense: released idle inhibit on shutdown");
+        eprintln!("holos: released idle inhibit on shutdown");
     }
     let _ = shut_tx.send(true);
+    let _ = hands_forwarder.await;
     let _ = server_handle.await;
-    eprintln!("xreal-sense: shutdown complete");
+    eprintln!("holos: shutdown complete");
     Ok(())
+}
+
+fn publish_hands_update(hub: &Arc<IpcHub>, glasses_connected: &AtomicBool, upd: HandsUpdate) {
+    let connected = glasses_connected.load(Ordering::Relaxed);
+    let immediate = upd.snapshot.error.is_some() || upd.triggered.is_some();
+    hub.update_hands(upd.snapshot, true, immediate);
+    if let Some(kind) = upd.triggered {
+        let detail = match upd.action_ran {
+            Some(act) => format!("{}:{}", kind.as_str(), act),
+            None => kind.as_str().to_string(),
+        };
+        hub.emit_event(EventMessage::new(
+            "gesture_triggered",
+            connected,
+            None,
+            None,
+            Some(detail),
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_control_command(
+    cmd: DaemonControl,
+    cfg: &mut AppConfig,
+    config_path: Option<&Path>,
+    idle: &Arc<IdleManager>,
+    audio: &Arc<AudioManager>,
+    parallax: &Arc<ParallaxManager>,
+    hands_mgr: &Arc<HandsManager>,
+    hub: &Arc<IpcHub>,
+    glasses_connected: &AtomicBool,
+    fusion: Option<&mut SensorFusion>,
+    worn: Option<&mut WornDetector>,
+) {
+    let connected = glasses_connected.load(Ordering::Relaxed);
+    match cmd {
+        DaemonControl::Recenter => {
+            if let Some(f) = fusion {
+                f.recenter();
+            }
+            let w_state = worn.map(|w| w.snapshot().state);
+            hub.emit_event(EventMessage::new("recentered", connected, w_state, None, None));
+        }
+        DaemonControl::Recalibrate => {
+            if let Some(f) = fusion {
+                f.recalibrate();
+            }
+            let w_state = worn.map(|w| w.snapshot().state);
+            hub.emit_event(EventMessage::new(
+                "recalibrated",
+                connected,
+                w_state,
+                None,
+                None,
+            ));
+        }
+        DaemonControl::ReloadConfig => {
+            reload_config_in_place(
+                cfg,
+                config_path,
+                idle,
+                audio,
+                parallax,
+                hands_mgr,
+                hub,
+                worn,
+            )
+            .await;
+        }
+        DaemonControl::HandsSet { enabled, mode } => {
+            if let Some(en) = enabled {
+                cfg.hands.enabled = en;
+            }
+            if let Some(m) = mode {
+                cfg.hands.mode = m;
+            }
+            let snap = hands_mgr.set_runtime(enabled, mode).await;
+            let detail = format!("enabled={} mode={}", snap.enabled, snap.mode.as_str());
+            hub.update_hands(snap, true, true);
+            hub.emit_event(EventMessage::new(
+                "hands_state_changed",
+                connected,
+                None,
+                None,
+                Some(detail),
+            ));
+        }
+        DaemonControl::InjectHands(frame) => {
+            let upd = hands_mgr.inject_raw_frame(frame, now_unix_ms()).await;
+            publish_hands_update(hub, glasses_connected, upd);
+        }
+    }
 }
 
 async fn connect_link(link: &XrealLink) -> Result<TcpStream, std::io::Error> {
     let sock = TcpSocket::new_v4()?;
-    // Bind local IP so routing deterministically uses this USB link-local interface without CAP_NET_RAW.
     let local_addr = SocketAddr::V4(SocketAddrV4::new(link.local_ip, 0));
     sock.bind(local_addr)?;
     let remote_addr = SocketAddr::V4(SocketAddrV4::new(link.peer_ip, link.port));
@@ -235,12 +413,14 @@ async fn connect_link(link: &XrealLink) -> Result<TcpStream, std::io::Error> {
     Ok(stream)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reload_config_in_place(
     cfg: &mut AppConfig,
     config_path: Option<&Path>,
     idle: &Arc<IdleManager>,
     audio: &Arc<AudioManager>,
     parallax: &Arc<ParallaxManager>,
+    hands_mgr: &Arc<HandsManager>,
     hub: &Arc<IpcHub>,
     worn: Option<&mut WornDetector>,
 ) {
@@ -256,6 +436,11 @@ async fn reload_config_in_place(
             };
             idle.apply_config(next.idle.clone(), currently_worn).await;
             parallax.sync(&next.parallax, connected).await;
+            let hands_snap = hands_mgr.sync_disk_config(next.hands.clone()).await;
+            let mut next = next;
+            next.hands.enabled = hands_snap.enabled;
+            next.hands.mode = hands_snap.mode;
+            hub.update_hands(hands_snap, true, true);
             let (prev_audio, next_audio) = audio.update_config(next.audio.clone());
             if !prev_audio && next_audio && currently_worn {
                 let audio_clone = audio.clone();
@@ -263,7 +448,7 @@ async fn reload_config_in_place(
                     let ran = audio_clone.route_to_glasses().await;
                     if !ran.is_empty() {
                         eprintln!(
-                            "xreal-sense: audio follow-me routed after config reload: {}",
+                            "holos: audio follow-me routed after config reload: {}",
                             ran.join(", ")
                         );
                     }
@@ -271,7 +456,7 @@ async fn reload_config_in_place(
             }
             hub.set_default_publish_hz(next.daemon.publish_hz);
             *cfg = next;
-            eprintln!("xreal-sense: reloaded configuration");
+            eprintln!("holos: reloaded configuration");
             hub.emit_event(EventMessage::new(
                 "config_reloaded",
                 connected,
@@ -281,12 +466,13 @@ async fn reload_config_in_place(
             ));
         }
         Err(e) => {
-            eprintln!("xreal-sense: config reload failed: {e}");
+            eprintln!("holos: config reload failed: {e}");
         }
     }
 }
 
-async fn run_connected_session(
+#[allow(clippy::too_many_arguments)]
+async fn run_x1_tcp_session(
     cfg: &mut AppConfig,
     config_path: Option<&Path>,
     link: &XrealLink,
@@ -295,6 +481,8 @@ async fn run_connected_session(
     idle: &Arc<IdleManager>,
     audio: &Arc<AudioManager>,
     parallax: &Arc<ParallaxManager>,
+    hands_mgr: &Arc<HandsManager>,
+    glasses_connected: &AtomicBool,
     ctrl_rx: &mut mpsc::UnboundedReceiver<DaemonControl>,
     shut_rx: &mut watch::Receiver<bool>,
 ) {
@@ -311,13 +499,14 @@ async fn run_connected_session(
     let mut hz_window_count = 0u64;
     let mut measured_hz = 0.0f64;
 
-    // Internal broadcast cadence dynamically scales with the fastest active subscriber (up to 120 Hz),
-    // while each client throttles to its own subscribed `rate_hz` and 0-listener periods skip serialization.
     let init_interval = Duration::from_secs_f64(1.0 / hub.effective_broadcast_hz());
     let mut last_publish = Instant::now() - init_interval;
     let read_timeout = Duration::from_secs_f64(cfg.daemon.read_timeout_secs.clamp(0.5, 10.0));
 
+    let caps = xreal_x1::x1_capabilities();
     let make_device = |dev_id: Option<u64>, hz: f64| DeviceInfo {
+        brand: "xreal".into(),
+        transport: "tcp_x1".into(),
         vendor_id: link.vendor_id.clone(),
         product_id: link.product_id.clone(),
         product: link.product.clone(),
@@ -326,9 +515,9 @@ async fn run_connected_session(
         peer: format!("{}:{}", link.peer_ip, link.port),
         device_id: dev_id,
         imu_hz: (hz * 10.0).round() / 10.0,
+        capabilities: caps.clone(),
     };
 
-    // Publish immediate connected state & event
     hub.set_state(
         StateMessage {
             v: PROTOCOL_VERSION,
@@ -338,6 +527,7 @@ async fn run_connected_session(
             device: Some(make_device(None, 0.0)),
             worn: worn.snapshot(),
             pose: None,
+            hands: hub.current_hands(),
         },
         true,
     );
@@ -355,61 +545,57 @@ async fn run_connected_session(
     watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        // Handle any pending IPC control commands (recenter / recalibrate).
         while let Ok(cmd) = ctrl_rx.try_recv() {
-            match cmd {
-                DaemonControl::Recenter => {
-                    fusion.recenter();
-                    hub.emit_event(EventMessage::new(
-                        "recentered",
-                        true,
-                        Some(worn.snapshot().state),
-                        None,
-                        None,
-                    ));
-                }
-                DaemonControl::Recalibrate => {
-                    fusion.recalibrate();
-                    hub.emit_event(EventMessage::new(
-                        "recalibrated",
-                        true,
-                        Some(worn.snapshot().state),
-                        None,
-                        None,
-                    ));
-                }
-                DaemonControl::ReloadConfig => {
-                    reload_config_in_place(
-                        cfg,
-                        config_path,
-                        idle,
-                        audio,
-                        parallax,
-                        hub,
-                        Some(&mut worn),
-                    )
-                    .await;
-                }
-            }
+            handle_control_command(
+                cmd,
+                cfg,
+                config_path,
+                idle,
+                audio,
+                parallax,
+                hands_mgr,
+                hub,
+                glasses_connected,
+                Some(&mut fusion),
+                Some(&mut worn),
+            )
+            .await;
         }
 
         let n = tokio::select! {
             biased;
             res = stream.read(&mut buf) => match res {
-                Ok(0) => break, // clean EOF
+                Ok(0) => break,
                 Ok(n) => {
                     last_rx = Instant::now();
                     n
                 }
                 Err(e) => {
-                    eprintln!("xreal-sense: TCP read error on {}: {e}", link.interface);
+                    eprintln!("holos: TCP read error on {}: {e}", link.interface);
                     break;
                 }
             },
+            Some(cmd) = ctrl_rx.recv() => {
+                handle_control_command(
+                    cmd,
+                    cfg,
+                    config_path,
+                    idle,
+                    audio,
+                    parallax,
+                    hands_mgr,
+                    hub,
+                    glasses_connected,
+                    Some(&mut fusion),
+                    Some(&mut worn),
+                )
+                .await;
+                continue;
+            }
             _ = watchdog.tick() => {
                 if last_rx.elapsed() >= read_timeout {
                     eprintln!(
-                        "xreal-sense: stream stalled for {:.1}s on {}, reconnecting",
+                        "holos: stream stalled for {:.1}s on {}, reconnecting",
                         read_timeout.as_secs_f64(),
                         link.interface
                     );
@@ -482,11 +668,142 @@ async fn run_connected_session(
                     device: Some(make_device(device_id, measured_hz)),
                     worn: worn.snapshot(),
                     pose: latest_pose.clone(),
+                    hands: hub.current_hands(),
                 },
                 true,
             );
         }
     }
+}
+
+/// Connected session runner for multi-brand USB HID AR glasses (XREAL Air, VITURE, Rokid, RayNeo).
+#[allow(clippy::too_many_arguments)]
+async fn run_hid_session(
+    cfg: &mut AppConfig,
+    config_path: Option<&Path>,
+    dev: &DetectedGlasses,
+    hub: &Arc<IpcHub>,
+    idle: &Arc<IdleManager>,
+    audio: &Arc<AudioManager>,
+    parallax: &Arc<ParallaxManager>,
+    hands_mgr: &Arc<HandsManager>,
+    glasses_connected: &AtomicBool,
+    ctrl_rx: &mut mpsc::UnboundedReceiver<DaemonControl>,
+    shut_rx: &mut watch::Receiver<bool>,
+) {
+    parallax.sync(&cfg.parallax, true).await;
+    let mut fusion = SensorFusion::new(FusionConfig::from(&cfg.fusion));
+    let mut worn = WornDetector::new(cfg.worn.clone(), now_unix_ms());
+
+    let (sample_tx, mut sample_rx) = mpsc::channel(256);
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = spawn_hid_stream(dev.clone(), sample_tx, stop.clone());
+
+    let mut hz_window_start = Instant::now();
+    let mut hz_window_count = 0u64;
+    let mut measured_hz = 0.0f64;
+    let mut last_publish = Instant::now();
+
+    let make_device = |hz: f64| DeviceInfo {
+        brand: dev.brand.as_str().into(),
+        transport: dev.transport.as_str().into(),
+        vendor_id: dev.vendor_id.clone(),
+        product_id: dev.product_id.clone(),
+        product: dev.model.clone(),
+        interface: dev.interface.clone(),
+        driver: dev.driver_name.clone(),
+        peer: dev.peer.clone(),
+        device_id: None,
+        imu_hz: (hz * 10.0).round() / 10.0,
+        capabilities: dev.capabilities.clone(),
+    };
+
+    hub.set_state(
+        StateMessage {
+            v: PROTOCOL_VERSION,
+            msg_type: "state",
+            ts_ms: now_unix_ms(),
+            connected: true,
+            device: Some(make_device(0.0)),
+            worn: worn.snapshot(),
+            pose: None,
+            hands: hub.current_hands(),
+        },
+        true,
+    );
+    hub.emit_event(EventMessage::new(
+        "connected",
+        true,
+        Some(WornState::Unknown),
+        None,
+        Some(format!("{} ({})", dev.model, dev.interface)),
+    ));
+
+    loop {
+        tokio::select! {
+            biased;
+            sample = sample_rx.recv() => {
+                let Some(s) = sample else { break; };
+                hz_window_count += 1;
+                let now_ms = now_unix_ms();
+                let fused = fusion.update(s.timestamp_ns, s.gyro_rad_s, s.accel_m_s2, s.temperature_c);
+                let mut dirty = false;
+                if let Some(transition) = worn.update_imu(s.timestamp_ns, fused.gyro_rad_s, fused.accel_m_s2, now_ms) {
+                    dirty = true;
+                    handle_worn_transition(cfg, hub, idle, audio, transition);
+                }
+
+                let hz_elapsed = hz_window_start.elapsed().as_secs_f64();
+                if hz_elapsed >= 1.0 {
+                    measured_hz = hz_window_count as f64 / hz_elapsed;
+                    hz_window_count = 0;
+                    hz_window_start = Instant::now();
+                }
+
+                let broadcast_interval = Duration::from_secs_f64(1.0 / hub.effective_broadcast_hz());
+                if dirty || last_publish.elapsed() >= broadcast_interval {
+                    last_publish = Instant::now();
+                    hub.set_state(
+                        StateMessage {
+                            v: PROTOCOL_VERSION,
+                            msg_type: "state",
+                            ts_ms: now_ms,
+                            connected: true,
+                            device: Some(make_device(measured_hz)),
+                            worn: worn.snapshot(),
+                            pose: Some(PoseSnapshot::from_fused(fused, s.mag_ut)),
+                            hands: hub.current_hands(),
+                        },
+                        true,
+                    );
+                }
+            }
+            Some(cmd) = ctrl_rx.recv() => {
+                handle_control_command(
+                    cmd,
+                    cfg,
+                    config_path,
+                    idle,
+                    audio,
+                    parallax,
+                    hands_mgr,
+                    hub,
+                    glasses_connected,
+                    Some(&mut fusion),
+                    Some(&mut worn),
+                )
+                .await;
+            }
+            _ = shut_rx.changed() => {
+                if *shut_rx.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
 }
 
 fn handle_worn_transition(
@@ -505,7 +822,7 @@ fn handle_worn_transition(
         WornTransition::PutOn => (WornState::NotWorn, WornState::Worn, "put_on"),
     };
 
-    eprintln!("xreal-sense: worn transition {prev:?} -> {next:?} ({label})");
+    eprintln!("holos: worn transition {prev:?} -> {next:?} ({label})");
     hub.emit_event(EventMessage::new(
         "worn_changed",
         true,
@@ -523,7 +840,7 @@ fn handle_worn_transition(
             tokio::spawn(async move {
                 let ran = run_take_off_actions(&take_off_cfg, &idle_clone, &audio_clone).await;
                 if !ran.is_empty() {
-                    eprintln!("xreal-sense: take-off actions executed: {}", ran.join(", "));
+                    eprintln!("holos: take-off actions executed: {}", ran.join(", "));
                     hub_clone.emit_event(EventMessage::new(
                         "actions_executed",
                         true,
@@ -542,7 +859,7 @@ fn handle_worn_transition(
             tokio::spawn(async move {
                 let ran = run_put_on_actions(&put_on_cfg, &idle_clone, &audio_clone).await;
                 if !ran.is_empty() {
-                    eprintln!("xreal-sense: put-on actions executed: {}", ran.join(", "));
+                    eprintln!("holos: put-on actions executed: {}", ran.join(", "));
                     hub_clone.emit_event(EventMessage::new(
                         "actions_executed",
                         true,
@@ -560,10 +877,7 @@ fn handle_worn_transition(
             tokio::spawn(async move {
                 let ran = run_initial_worn_actions(&idle_clone, &audio_clone).await;
                 if !ran.is_empty() {
-                    eprintln!(
-                        "xreal-sense: initial-worn actions executed: {}",
-                        ran.join(", ")
-                    );
+                    eprintln!("holos: initial-worn actions executed: {}", ran.join(", "));
                     hub_clone.emit_event(EventMessage::new(
                         "actions_executed",
                         true,
@@ -609,14 +923,11 @@ mod tests {
         let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tcp_addr = tcp_listener.local_addr().unwrap();
 
-        // Spawn mock glasses streaming 200ms dead still (initial_not_worn), then pickup -> worn,
-        // then dead still -> taken_off (using shortened test delays and NO desktop side-effects).
         let producer = tokio::spawn(async move {
             let (mut sock, _) = tcp_listener.accept().await.unwrap();
             let mut ts = 1_000_000u64;
             let mut batch = Vec::with_capacity(REPORT_FRAME_LEN * 50);
 
-            // 0.6s dead still -> settles InitialNotWorn (initial_decide_secs = 0.3)
             for _ in 0..600 {
                 batch.extend_from_slice(&make_imu_frame(ts, [0.001, -0.001, 0.0], [0.0, -9.81, 0.0]));
                 ts += 1_000_000;
@@ -625,7 +936,6 @@ mod tests {
                     batch.clear();
                 }
             }
-            // 0.5s pickup -> PutOn (on_delay_secs = 0.2)
             for _ in 0..500 {
                 batch.extend_from_slice(&make_imu_frame(ts, [0.05, -0.30, 0.0], [0.0, -9.81, 0.0]));
                 ts += 1_000_000;
@@ -634,7 +944,6 @@ mod tests {
                     batch.clear();
                 }
             }
-            // 1.5s dead still -> clears 1.0s sliding window + crosses 0.3s off_delay_secs -> TakenOff
             for _ in 0..1500 {
                 batch.extend_from_slice(&make_imu_frame(ts, [0.0, 0.0, 0.0], [0.0, -9.81, 0.0]));
                 ts += 1_000_000;
@@ -650,18 +959,20 @@ mod tests {
         });
 
         let sock_path = std::env::temp_dir().join(format!(
-            "xreal-sense-e2e-{}.sock",
+            "holos-e2e-{}.sock",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&sock_path);
         let listener = bind_socket(&sock_path).await.unwrap();
-        let _guard = SocketGuard(sock_path.clone());
+        let _guard = SocketGuard {
+            primary: sock_path.clone(),
+            legacy_symlink: None,
+        };
 
         let mut cfg = AppConfig::default();
         cfg.worn.initial_decide_secs = 0.3;
         cfg.worn.on_delay_secs = 0.2;
         cfg.worn.off_delay_secs = 0.3;
-        // Disable real desktop side-effects in tests!
         cfg.actions.on_take_off.lock_screen = false;
         cfg.actions.on_take_off.pause_media = false;
         cfg.actions.on_take_off.laptop_screen_on = false;
@@ -669,20 +980,22 @@ mod tests {
         cfg.idle.inhibit_while_worn = false;
         cfg.audio.follow_me = false;
         cfg.parallax.enabled = false;
+        cfg.hands.enabled = false;
 
         let (hub, mut ctrl_rx) = IpcHub::new(60.0);
+        let glasses_connected = Arc::new(AtomicBool::new(true));
+        let (hands_mgr, _hands_rx) = HandsManager::new(cfg.hands.clone(), glasses_connected.clone());
         let idle = Arc::new(IdleManager::with_marker_path(
             cfg.idle.clone(),
-            std::env::temp_dir().join(format!("xreal-sense-e2e-{}.idle", std::process::id())),
+            std::env::temp_dir().join(format!("holos-e2e-{}.idle", std::process::id())),
         ));
         let audio = Arc::new(AudioManager::new(cfg.audio.clone()));
         let parallax = Arc::new(ParallaxManager::with_marker_path(
-            std::env::temp_dir().join(format!("xreal-sense-e2e-{}.glass", std::process::id())),
+            std::env::temp_dir().join(format!("holos-e2e-{}.glass", std::process::id())),
         ));
         let (shut_tx, mut shut_rx) = watch::channel(false);
         let server_task = tokio::spawn(serve_socket(listener, hub.clone(), shut_rx.clone()));
 
-        // Subscribe to events on the Unix socket before starting the session
         let client = UnixStream::connect(&sock_path).await.unwrap();
         let (cr, mut cw) = client.into_split();
         cw.write_all(b"{\"cmd\":\"subscribe\",\"events_only\":true}\n")
@@ -702,7 +1015,7 @@ mod tests {
         let stream = TcpStream::connect(tcp_addr).await.unwrap();
         let session_hub = hub.clone();
         let session_task = tokio::spawn(async move {
-            run_connected_session(
+            run_x1_tcp_session(
                 &mut cfg,
                 None,
                 &link,
@@ -711,6 +1024,8 @@ mod tests {
                 &idle,
                 &audio,
                 &parallax,
+                &hands_mgr,
+                &glasses_connected,
                 &mut ctrl_rx,
                 &mut shut_rx,
             )
@@ -742,10 +1057,11 @@ mod tests {
 
         assert_eq!(events, vec!["initial_not_worn", "put_on", "taken_off"]);
 
-        // Verify live pose was populated too
         let snap: serde_json::Value = serde_json::from_str(&hub.current_state_json()).unwrap();
+        assert_eq!(snap["v"], 2);
         assert_eq!(snap["connected"], true);
-        assert_eq!(snap["device"]["device_id"], 0x00fe_49f8u64);
+        assert_eq!(snap["device"]["brand"], "xreal");
+        assert_eq!(snap["device"]["capabilities"]["has_dimmer"], true);
         assert!(snap["pose"]["euler_deg"]["yaw"].as_f64().is_some());
 
         let _ = shut_tx.send(true);

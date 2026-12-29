@@ -1,6 +1,6 @@
-# Multi-Device Spatial Computing Vision
+# Holos: Multi-Device Spatial Computing & Bare-Hand Vision
 
-> **North Star:** Evolve today's XREAL 1S + Omarchy Linux stack into a **unified, hardware-agnostic spatial workspace and holographic artifact system** that spans tethered AR glasses, locked standalone XR devices (such as XREAL Aura / Android XR, Quest, and VisionOS), and open Linux-native spatial compute — without rewriting workflows, agent skills, or Holofacts.
+> **North Star:** Evolve the Omarchy Linux spatial stack into **Holos** (`github.com/ruttydm/holos`) — a **unified, hardware-agnostic spatial workspace, bare-hand gesture engine, and Stark Lab holographic artifact system** that works standalone on a bare laptop (zero glasses needed), across tethered multi-brand AR glasses (XREAL, VITURE, Rokid, RayNeo), and onto future standalone XR devices (XREAL Aura / Android XR, Quest, VisionOS, and open Linux-native spatial compute) without rewriting workflows, agent skills, or Holofacts.
 
 ---
 
@@ -8,7 +8,7 @@
 
 | Tier | Target Hardware | OS / Bootloader Reality | Role of Omarchy & This Stack |
 | --- | --- | --- | --- |
-| **Tier 1 · Tethered Display Glasses** *(Today)* | XREAL 1S / One / One Pro / 1 Pro+ / Air 2, VITURE, Rokid, RayNeo, Legion Glasses | USB-C DP Alt Mode + USB IMU/control; host Linux owns display & compute | Omarchy Linux **is** the spatial host (`xreal-sense`, `hypr-xreal-sbs.so`, `holofact-view`, `xreal-panel`). |
+| **Tier 1 · Bare Laptop + Tethered Display Glasses** *(Today — Implemented in Holos v0.2)* | Bare laptop webcam + XREAL 1S / One / One Pro / Air / Air 2, VITURE, Rokid, RayNeo | USB-C DP Alt Mode + USB Ethernet / USB HID IMU & control + local V4L2 webcam hand tracking; host Linux owns display & compute | Omarchy Linux **is** the spatial host (`holos`, `holos-panel`, `holos-parallax`, `holos-display`, `ruttydm.holos`, `holofact-view`). |
 | **Tier 2 · Standalone Android XR / XR Headsets** *(XREAL Aura, Quest, VisionOS)* | XREAL Aura (Snapdragon Reality Elite + X1S + Android XR), Meta Quest, Pico, Apple Vision Pro | **Mixed:** XREAL Aura's Compute Puck has an **unlockable bootloader** (KernelSU + custom kernels confirmed), while Quest/VisionOS are locked. Even unlocked, Qualcomm 6DoF SLAM & hand-tracking rely on Android XR blobs. | **Hybrid client + rooted bridge:** Keep native 6DoF/hand-tracking intact via a thin OpenXR/WebXR "Omarchy Portal" streaming individual Hyprland windows from your Omarchy host, running **Holofacts natively via WebXR**, and (on rooted Aura) adding custom refresh/kernel tweaks, local Linux containers, or direct X1S protocol probing. |
 | **Tier 3 · Open Linux-Native Spatial Compute** *(Future Standalone Omarchy XR)* | Unlockable ARM Linux compute pucks, Steam Deck / Linux handhelds, MacBook clamshell cyberdeck, Monado + Stardust XR stacks | Full root / kernel / Wayland control | Omarchy itself **is** the standalone spatial OS running the exact same daemon, compositor, and Holofact runtime natively. |
 
@@ -67,17 +67,17 @@ Keeping strict boundaries between **drivers**, **daemon**, **render targets**, a
 │   • Full-SBS 3D     → tethered glasses (holofact-view & hypr-xreal-sbs.so)   │
 │   • 6DoF WebXR/XR   → XREAL Aura / Android XR / Quest / VisionOS / Monado    │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ Layer 2 · Unified Spatial Daemon (evolution of `xreal-sense`)                │
-│   • Single local Unix socket + localhost/LAN WebSocket protocol:             │
+│ Layer 2 · Unified Spatial + Hand Daemon (`holos` / `holosd.service`)         │
+│   • Single local Unix socket (`$XDG_RUNTIME_DIR/holos.sock`, v2 NDJSON):     │
 │     - 3DoF / 6DoF pose + head-relative orientation + worn state              │
-│     - Gestures (temple double-tap, armed nod/shake, future hand pinch)       │
-│     - Capability descriptor (dof, fov, per_eye_res, dimmer, brightness, sbs) │
-│     - Profiles & desktop actions                                             │
+│     - Standalone & AR 21-joint camera hand tracking + 12 gestures            │
+│     - Capability descriptor (brand, transport, dimmer, brightness, sbs, ...) │
+│     - Profiles, desktop bindings & smart worn actions                        │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ Layer 1 · Pluggable Hardware & Remote Drivers                                │
+│ Layer 1 · Pluggable Hardware, Camera & Remote Drivers                        │
 │   • XREAL X1 TCP driver (`169.254.2.1:52998/52999`)          [Implemented]   │
-│   • USB HID glasses driver / `XRLinuxDriver` bridge          [Planned]       │
-│     (VITURE, Rokid, RayNeo, XREAL Air / Air 2)                               │
+│   • USB HID glasses drivers (XREAL Air, VITURE, Rokid, RayNeo) [Implemented] │
+│   • Pure-Rust V4L2 + MediaPipe ONNX hand tracker (`tract`)   [Implemented]   │
 │   • Remote OpenXR / Android XR telemetry client bridge       [Future]        │
 │   • Native Linux Monado / OpenXR driver                      [Future]        │
 └──────────────────────────────────────────────────────────────────────────────┘

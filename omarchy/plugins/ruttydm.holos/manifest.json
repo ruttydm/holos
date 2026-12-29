@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "ruttydm.holos",
+  "name": "Holos",
+  "version": "2.0.0",
+  "author": "ruttydm",
+  "description": "Multi-brand AR/XR glasses & standalone bare-hand gesture control for Omarchy.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Holos",
+    "description": "Controls connected AR glasses (XREAL, VITURE, Rokid, RayNeo) and standalone camera hand-gesture control even without glasses. Click for controls; right-click toggles laptop screen (with glasses) or hand tracking (standalone).",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

@@ -13,12 +13,14 @@ import {
   HeadTrackerClient,
   HolofactHud,
   attachIdleCursorHider,
+  bindHandGestures,
   bindHolofactKeys,
   clamp,
   cycleViewMode,
   detectInitialMode,
   ensureHolofactStyles,
   formatModeLabel,
+  handDelta,
   isStereoFullscreenMode,
   notifyHolofactReady,
   pxPerDeg,
@@ -28,6 +30,32 @@ import {
 // ---------------------------------------------------------------------------
 // Pure exported math & SVG rewrite helpers (unit-testable in Node)
 // ---------------------------------------------------------------------------
+
+// A pinch offsets both eyes equally, preserving disparity and the text plane.
+export class HandPeek {
+  constructor() {
+    this.reset();
+  }
+
+  reset() {
+    this.x = this.y = this.targetX = this.targetY = 0;
+  }
+
+  ingest(gesture) {
+    if (gesture?.kind !== "pinch_drag") {
+      this.targetX = this.targetY = 0;
+      return;
+    }
+    this.targetX = clamp(this.targetX + handDelta(gesture.delta?.[0]) * 2, -0.35, 0.35);
+    this.targetY = clamp(this.targetY + handDelta(gesture.delta?.[1]) * 2, -0.35, 0.35);
+  }
+
+  update(dt) {
+    const alpha = 1 - Math.exp(-dt / 0.09);
+    this.x += (this.targetX - this.x) * alpha;
+    this.y += (this.targetY - this.y) * alpha;
+  }
+}
 
 export const MIN_LAYER_DEPTH = -1.2;
 export const MAX_LAYER_DEPTH = 3.5;
@@ -399,7 +427,6 @@ class LayersHolofact {
       enabled: this.headParallaxPx > 0 && options.headTrack !== false,
       headMode: options.headMode || "spring",
     });
-    this.headTracker.start();
 
     this.hud = new HolofactHud(this.hostEl, {
       title: this.title,
@@ -412,6 +439,10 @@ class LayersHolofact {
         else if (act === "step") this.goToStep(val);
       },
     });
+
+    this.handPeek = new HandPeek();
+    bindHandGestures(this, (gesture) => this.handPeek.ingest(gesture));
+    this.headTracker.start();
 
     this._unbindKeys = bindHolofactKeys({
       togglePause: () => this.togglePause(),
@@ -439,7 +470,8 @@ class LayersHolofact {
     this._applyDepthTransforms(0, 0);
 
     this._frameCount = 0;
-    this._rafId = requestAnimationFrame(() => this._tick());
+    this._lastFrameMs = performance.now();
+    this._rafId = requestAnimationFrame((now) => this._tick(now));
     this._auditTimer = setTimeout(() => {
       if (!this.disposed) {
         try {
@@ -635,8 +667,6 @@ class LayersHolofact {
     if (!stage) return;
     const isStereo = this.mode === "sbs" || this.mode === "tb";
     const effGain = isStereo ? this.depthGain : 0;
-    const effHeadX = isStereo ? headX : this.hoverX * 0.45;
-    const effHeadY = isStereo ? headY : this.hoverY * 0.45;
 
     const nodes = stage.querySelectorAll("[data-depth]");
     for (const el of nodes) {
@@ -647,8 +677,8 @@ class LayersHolofact {
         baseDisparityPx: this.baseDisparityPx,
         depthGain: effGain,
         eyeSign,
-        headX: effHeadX,
-        headY: effHeadY,
+        headX,
+        headY,
         parallaxPx: this.headParallaxPx,
       });
       const rx = depth === 0 ? Math.round(dx) : Math.round(dx * 10) / 10;
@@ -660,6 +690,9 @@ class LayersHolofact {
   }
 
   _applyDepthTransforms(headX, headY) {
+    const stereo = this.mode === "sbs" || this.mode === "tb";
+    headX = clamp((stereo ? headX : this.hoverX * 0.45) + this.handPeek.x, -1, 1);
+    headY = clamp((stereo ? headY : this.hoverY * 0.45) + this.handPeek.y, -1, 1);
     this._lastAppliedHeadX = headX;
     this._lastAppliedHeadY = headY;
     this._applyDepthTransformsToStage(this.originalStage, +1, headX, headY);
@@ -668,9 +701,12 @@ class LayersHolofact {
     }
   }
 
-  _tick() {
+  _tick(now) {
     if (this.disposed) return;
+    const dt = clamp((now - this._lastFrameMs) / 1000, 0, 0.08);
+    this._lastFrameMs = now;
     if (!this.paused) {
+      this.handPeek.update(dt);
       const pose = this.headTracker.getPose();
       this._applyDepthTransforms(pose.x, pose.y);
     }
@@ -678,7 +714,11 @@ class LayersHolofact {
     if (this._frameCount === 2) {
       notifyHolofactReady({ format: "layers" });
     }
-    this._rafId = requestAnimationFrame(() => this._tick());
+    this._rafId = requestAnimationFrame((now) => this._tick(now));
+  }
+
+  onHands(fn) {
+    return this.headTracker.onHands(fn);
   }
 
   goToStep(idx) {
@@ -728,6 +768,7 @@ class LayersHolofact {
 
   recenter() {
     this.headTracker.recenter();
+    this.handPeek.reset();
     this.hoverX = 0;
     this.hoverY = 0;
     this._applyDepthTransforms(0, 0);
@@ -742,8 +783,8 @@ class LayersHolofact {
 
     const isStereo = this.mode === "sbs" || this.mode === "tb";
     const effGain = isStereo ? this.depthGain : 0;
-    const effHeadX = isStereo ? this._lastAppliedHeadX : this.hoverX * 0.45;
-    const effHeadY = isStereo ? this._lastAppliedHeadY : this.hoverY * 0.45;
+    const effHeadX = this._lastAppliedHeadX;
+    const effHeadY = this._lastAppliedHeadY;
 
     const stageRect = this.originalStage.getBoundingClientRect();
     const scaleX = stageRect.width > 0 ? EYE_WIDTH_PX / stageRect.width : 1;

@@ -3,6 +3,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -13,12 +14,36 @@
 
 namespace {
 
+bool isSupportedGlassesName(const QString &text) {
+    return text.contains(QStringLiteral("XREAL"), Qt::CaseInsensitive) ||
+           text.contains(QStringLiteral("Nreal"), Qt::CaseInsensitive) ||
+           text.contains(QStringLiteral("VITURE"), Qt::CaseInsensitive) ||
+           text.contains(QStringLiteral("Rokid"), Qt::CaseInsensitive) ||
+           text.contains(QStringLiteral("RayNeo"), Qt::CaseInsensitive);
+}
+
 QString senseSocketPath() {
     const QString rt = qEnvironmentVariable("XDG_RUNTIME_DIR");
     if (!rt.isEmpty()) {
-        return rt + QStringLiteral("/xreal-sense.sock");
+        const QString primary = rt + QStringLiteral("/holos.sock");
+        if (QFileInfo::exists(primary)) {
+            return primary;
+        }
+        const QString legacy = rt + QStringLiteral("/xreal-sense.sock");
+        if (QFileInfo::exists(legacy)) {
+            return legacy;
+        }
+        return primary;
     }
-    return QStringLiteral("/tmp/xreal-sense-%1.sock").arg(static_cast<qulonglong>(geteuid()));
+    const QString primary = QStringLiteral("/tmp/holos-%1.sock").arg(static_cast<qulonglong>(geteuid()));
+    if (QFileInfo::exists(primary)) {
+        return primary;
+    }
+    const QString legacy = QStringLiteral("/tmp/xreal-sense-%1.sock").arg(static_cast<qulonglong>(geteuid()));
+    if (QFileInfo::exists(legacy)) {
+        return legacy;
+    }
+    return primary;
 }
 
 QString hyprSocket2Path() {
@@ -34,23 +59,46 @@ QString hyprSocket2Path() {
 
 ParallaxBackend::ParallaxBackend(bool previewMode, const QString &overrideStyle, QObject *parent)
     : QObject(parent), m_previewMode(previewMode), m_overrideStyle(overrideStyle) {
+    connect(&m_themeProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this](int code, QProcess::ExitStatus) {
+                if (code == 0) {
+                    parseThemeColors(m_themeProc.readAllStandardOutput());
+                }
+            });
+
     loadThemeAndWallpaper();
     setupWatchers();
 
     connect(&m_cfgProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
             [this](int code, QProcess::ExitStatus) {
                 if (code == 0) {
+                    m_cfgTriedFallback = false;
                     parseConfigJson(m_cfgProc.readAllStandardOutput());
+                } else if (!m_cfgTriedFallback) {
+                    m_cfgTriedFallback = true;
+                    m_cfgProc.start(QStringLiteral("xreal-sense"),
+                                    {QStringLiteral("config"), QStringLiteral("get"), QStringLiteral("--json")});
                 }
             });
+    connect(&m_cfgProc, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart && !m_cfgTriedFallback) {
+            m_cfgTriedFallback = true;
+            m_cfgProc.start(QStringLiteral("xreal-sense"),
+                            {QStringLiteral("config"), QStringLiteral("get"), QStringLiteral("--json")});
+        }
+    });
 
-    // Chained async monitor + clients fetch (event-driven, zero polling)
+    // Chained async monitor + clients fetch (event-driven; skips `clients -j` on pure-black styles!)
     connect(&m_monProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
             [this](int code, QProcess::ExitStatus) {
                 if (code != 0) {
                     return;
                 }
                 m_lastMonOut = m_monProc.readAllStandardOutput();
+                if (!needsWindowShadows()) {
+                    parseHyprSnapshot(m_lastMonOut, QByteArrayLiteral("[]"));
+                    return;
+                }
                 if (m_clientsProc.state() == QProcess::NotRunning) {
                     m_clientsProc.start(QStringLiteral("hyprctl"), {QStringLiteral("clients"), QStringLiteral("-j")});
                 }
@@ -63,17 +111,21 @@ ParallaxBackend::ParallaxBackend(bool previewMode, const QString &overrideStyle,
             });
 
     m_hyprDebounce.setSingleShot(true);
-    m_hyprDebounce.setInterval(35);
+    m_hyprDebounce.setInterval(45);
     connect(&m_hyprDebounce, &QTimer::timeout, this, &ParallaxBackend::refreshHyprlandWindows);
 
-    // xreal-sense Unix socket (60 Hz smooth IMU stream)
+    m_hyprReconnect.setSingleShot(true);
+    m_hyprReconnect.setInterval(1500);
+    connect(&m_hyprReconnect, &QTimer::timeout, this, &ParallaxBackend::connectHyprSocket);
+
+    // Holos Unix socket (60 Hz smooth IMU stream; topics: ["pose"] to avoid unnecessary hands payload)
     m_senseReconnect.setSingleShot(true);
     m_senseReconnect.setInterval(1200);
     connect(&m_senseReconnect, &QTimer::timeout, this, &ParallaxBackend::connectSenseSocket);
 
     connect(&m_senseSocket, &QLocalSocket::connected, this, [this]() {
         m_senseBuf.clear();
-        m_senseSocket.write("{\"cmd\":\"subscribe\",\"rate_hz\":60,\"events_only\":false}\n");
+        m_senseSocket.write("{\"cmd\":\"subscribe\",\"rate_hz\":60,\"events_only\":false,\"topics\":[\"pose\"]}\n");
     });
     connect(&m_senseSocket, &QLocalSocket::disconnected, this, [this]() {
         m_active = false;
@@ -97,7 +149,7 @@ ParallaxBackend::ParallaxBackend(bool previewMode, const QString &overrideStyle,
         }
     });
 
-    // Hyprland socket2 for zero-poll window geometry updates
+    // Hyprland socket2 for zero-poll window & monitor updates with automatic reconnect
     connect(&m_hyprSocket, &QLocalSocket::readyRead, this, [this]() {
         m_hyprBuf.append(m_hyprSocket.readAll());
         int nl = -1;
@@ -107,6 +159,16 @@ ParallaxBackend::ParallaxBackend(bool previewMode, const QString &overrideStyle,
             if (!line.isEmpty()) {
                 handleHyprLine(line);
             }
+        }
+    });
+    connect(&m_hyprSocket, &QLocalSocket::disconnected, this, [this]() {
+        if (!m_hyprReconnect.isActive()) {
+            m_hyprReconnect.start();
+        }
+    });
+    connect(&m_hyprSocket, &QLocalSocket::errorOccurred, this, [this](QLocalSocket::LocalSocketError) {
+        if (!m_hyprReconnect.isActive()) {
+            m_hyprReconnect.start();
         }
     });
 
@@ -142,9 +204,18 @@ ParallaxBackend::~ParallaxBackend() {
             }
         }
     };
+    stopProc(m_themeProc);
     stopProc(m_cfgProc);
     stopProc(m_monProc);
     stopProc(m_clientsProc);
+}
+
+bool ParallaxBackend::needsWindowShadows() const {
+    if (!m_tileShadows) {
+        return false;
+    }
+    // Black drop-shadows are optically invisible on pure #000000 OLED styles (void_stars / cyber_grid).
+    return m_style == QStringLiteral("wallpaper") || m_style == QStringLiteral("wallpaper_grid");
 }
 
 void ParallaxBackend::populatePreviewDemo() {
@@ -157,7 +228,6 @@ void ParallaxBackend::populatePreviewDemo() {
     m_smoothRoll = -2.5;
     m_tileShadows = true;
 
-    // Sample tiled + floating layout rects for visual verification
     QVariantList demo;
     QVariantMap left;
     left[QStringLiteral("x")] = 24;
@@ -202,29 +272,32 @@ void ParallaxBackend::loadThemeAndWallpaper() {
         const QString resolved = fi.canonicalFilePath().isEmpty() ? fi.absoluteFilePath() : fi.canonicalFilePath();
         m_wallpaperUrl = QUrl::fromLocalFile(resolved);
         m_wallpaperRev++;
+        emit themeChanged();
     }
 
-    QProcess proc;
-    proc.start(QStringLiteral("omarchy"), {QStringLiteral("theme"), QStringLiteral("color"), QStringLiteral("--all")});
-    if (proc.waitForFinished(1000) && proc.exitCode() == 0) {
-        QHash<QString, QString> map;
-        const QList<QByteArray> lines = proc.readAllStandardOutput().split('\n');
-        for (const QByteArray &raw : lines) {
-            const QList<QByteArray> parts = raw.trimmed().split('\t');
-            if (parts.size() >= 2) {
-                map.insert(QString::fromUtf8(parts[0]).trimmed(), QString::fromUtf8(parts[1]).trimmed());
-            }
+    if (m_themeProc.state() == QProcess::NotRunning) {
+        m_themeProc.start(QStringLiteral("omarchy"),
+                          {QStringLiteral("theme"), QStringLiteral("color"), QStringLiteral("--all")});
+    }
+}
+
+void ParallaxBackend::parseThemeColors(const QByteArray &out) {
+    QHash<QString, QString> map;
+    const QList<QByteArray> lines = out.split('\n');
+    for (const QByteArray &raw : lines) {
+        const QList<QByteArray> parts = raw.trimmed().split('\t');
+        if (parts.size() >= 2) {
+            map.insert(QString::fromUtf8(parts[0]).trimmed(), QString::fromUtf8(parts[1]).trimmed());
         }
-        auto pick = [&](const QString &key, const QColor &fb) -> QColor {
-            const QString val = map.value(key);
-            return (!val.isEmpty() && QColor::isValidColorName(val)) ? QColor(val) : fb;
-        };
-        m_bgColor = pick(QStringLiteral("dark_background"), pick(QStringLiteral("background"), m_bgColor));
-        m_accentColor = pick(QStringLiteral("accent"), m_accentColor);
-        m_cyanColor = pick(QStringLiteral("cyan"), m_cyanColor);
-        m_fgColor = pick(QStringLiteral("foreground"), m_fgColor);
     }
-
+    auto pick = [&](const QString &key, const QColor &fb) -> QColor {
+        const QString val = map.value(key);
+        return (!val.isEmpty() && QColor::isValidColorName(val)) ? QColor(val) : fb;
+    };
+    m_bgColor = pick(QStringLiteral("dark_background"), pick(QStringLiteral("background"), m_bgColor));
+    m_accentColor = pick(QStringLiteral("accent"), m_accentColor);
+    m_cyanColor = pick(QStringLiteral("cyan"), m_cyanColor);
+    m_fgColor = pick(QStringLiteral("foreground"), m_fgColor);
     emit themeChanged();
 }
 
@@ -245,7 +318,9 @@ void ParallaxBackend::refreshConfig() {
     if (m_cfgProc.state() != QProcess::NotRunning) {
         return;
     }
-    m_cfgProc.start(QStringLiteral("xreal-sense"), {QStringLiteral("config"), QStringLiteral("get"), QStringLiteral("--json")});
+    m_cfgTriedFallback = false;
+    m_cfgProc.start(QStringLiteral("holos"),
+                    {QStringLiteral("config"), QStringLiteral("get"), QStringLiteral("--json")});
 }
 
 void ParallaxBackend::parseConfigJson(const QByteArray &data) {
@@ -267,6 +342,10 @@ void ParallaxBackend::parseConfigJson(const QByteArray &data) {
         emit configChanged();
         syncAnimTimer();
         if (!m_previewMode) {
+            if (!needsWindowShadows() && !m_windowRects.isEmpty()) {
+                m_windowRects.clear();
+                emit windowsChanged();
+            }
             refreshHyprlandWindows();
         }
     }
@@ -281,10 +360,15 @@ void ParallaxBackend::connectSenseSocket() {
 }
 
 void ParallaxBackend::connectHyprSocket() {
+    if (m_hyprSocket.state() == QLocalSocket::ConnectedState ||
+        m_hyprSocket.state() == QLocalSocket::ConnectingState) {
+        return;
+    }
     const QString path = hyprSocket2Path();
     if (path.isEmpty()) {
         return;
     }
+    m_hyprBuf.clear();
     m_hyprSocket.connectToServer(path);
 }
 
@@ -294,11 +378,18 @@ void ParallaxBackend::handleHyprLine(const QByteArray &line) {
         return;
     }
     const QByteArray evt = line.left(sep);
+    if (evt == "monitoradded" || evt == "monitorremoved" || evt == "configreloaded") {
+        m_hyprDebounce.start();
+        return;
+    }
+    // Skip window-layout hyprctl spawns entirely when shadows are disabled or on pure-black OLED styles!
+    if (!needsWindowShadows()) {
+        return;
+    }
     if (evt == "openwindow" || evt == "closewindow" || evt == "movewindow" ||
         evt == "movewindowv2" || evt == "activewindow" || evt == "activewindowv2" ||
         evt == "workspace" || evt == "workspacev2" || evt == "focusedmon" ||
-        evt == "focusedmonv2" || evt == "changefloatingmode" || evt == "fullscreen" ||
-        evt == "monitoradded" || evt == "monitorremoved" || evt == "configreloaded") {
+        evt == "focusedmonv2" || evt == "changefloatingmode" || evt == "fullscreen") {
         m_hyprDebounce.start();
     }
 }
@@ -325,8 +416,7 @@ void ParallaxBackend::parseHyprSnapshot(const QByteArray &monData, const QByteAr
     for (const QJsonValue &val : monDoc.array()) {
         const QJsonObject m = val.toObject();
         const QString desc = m.value(QStringLiteral("description")).toString();
-        if (desc.contains(QStringLiteral("XREAL"), Qt::CaseInsensitive) ||
-            desc.contains(QStringLiteral("Nreal"), Qt::CaseInsensitive)) {
+        if (isSupportedGlassesName(desc)) {
             foundName = m.value(QStringLiteral("name")).toString();
             foundId = m.value(QStringLiteral("id")).toInt(-1);
             foundX = m.value(QStringLiteral("x")).toDouble(0.0);
@@ -347,7 +437,7 @@ void ParallaxBackend::parseHyprSnapshot(const QByteArray &monData, const QByteAr
     }
 
     QVariantList rects;
-    if (!m_tileShadows || m_monId < 0 || m_activeWsId < 0) {
+    if (!needsWindowShadows() || m_monId < 0 || m_activeWsId < 0) {
         if (!m_windowRects.isEmpty()) {
             m_windowRects.clear();
             emit windowsChanged();
@@ -360,7 +450,6 @@ void ParallaxBackend::parseHyprSnapshot(const QByteArray &monData, const QByteAr
         return;
     }
 
-    // Track focused window address (smallest focusHistoryID == 0)
     for (const QJsonValue &val : cDoc.array()) {
         const QJsonObject c = val.toObject();
         if (!c.value(QStringLiteral("mapped")).toBool(false) || c.value(QStringLiteral("hidden")).toBool(false)) {
@@ -408,8 +497,7 @@ QScreen *ParallaxBackend::findTargetScreen() const {
     }
     for (QScreen *s : screens) {
         const QString combined = s->manufacturer() + QLatin1Char(' ') + s->model() + QLatin1Char(' ') + s->name();
-        if (combined.contains(QStringLiteral("XREAL"), Qt::CaseInsensitive) ||
-            combined.contains(QStringLiteral("Nreal"), Qt::CaseInsensitive)) {
+        if (isSupportedGlassesName(combined)) {
             return s;
         }
     }
@@ -472,13 +560,10 @@ void ParallaxBackend::handleSenseLine(const QByteArray &line) {
         const double relRoll = rel.value(QStringLiteral("roll")).toDouble(0.0);
 
         if (m_tracking == QStringLiteral("anchor")) {
-            // Direct relative angle mapping with smooth tanh soft-clamping
             targetX = std::tanh(relYaw / 18.0);
             targetY = std::tanh(relPitch / 13.0);
             targetRoll = qBound(-6.0, relRoll * 0.25, 6.0);
         } else {
-            // Drift-free spring high-pass integrator: responds immediately to every head turn
-            // and elastically glides back toward center (tau = 3.5s) with zero cumulative drift.
             const double gxDeg = (gyro.size() >= 1 ? gyro[0].toDouble() : 0.0) * 57.2957795;
             const double gyDeg = (gyro.size() >= 2 ? gyro[1].toDouble() : 0.0) * 57.2957795;
             const double decay = std::exp(-dt / 3.5);
@@ -490,7 +575,6 @@ void ParallaxBackend::handleSenseLine(const QByteArray &line) {
             targetRoll = qBound(-5.0, relRoll * 0.18, 5.0);
         }
     } else {
-        // Gently settle back to neutral when resting/disconnected
         const double decay = std::exp(-dt / 0.8);
         m_springYaw *= decay;
         m_springPitch *= decay;
@@ -500,7 +584,6 @@ void ParallaxBackend::handleSenseLine(const QByteArray &line) {
     targetX *= sign;
     targetY *= sign;
 
-    // Smooth velvet EMA (~25 ms settling)
     const double alpha = 1.0 - std::exp(-dt / 0.045);
     const double nextX = m_smoothX + (targetX - m_smoothX) * alpha;
     const double nextY = m_smoothY + (targetY - m_smoothY) * alpha;

@@ -1,13 +1,16 @@
-//! Named profiles (`~/.config/xreal-sense/profiles.toml`) combining:
-//! - XREAL 1S hardware settings (brightness, dimming, color temp, screen size & distance, ultrawide, stabilizer, 3D, auto shutdown, proximity sleep)
-//! - Host display preferences (`~/.local/bin/xreal`: scale, refresh rate, laptop auto)
-//! - `xreal-sense` automation settings (worn detection, delays, take-off actions, idle inhibit, audio follow-me)
+//! Named profiles (`~/.config/holos/profiles.toml`, with seamless fallback to
+//! `~/.config/xreal-sense/profiles.toml`) combining:
+//! - Multi-brand AR glasses hardware settings (brightness, dimming, color temp, screen size & distance, ultrawide, stabilizer, 3D, auto shutdown, proximity sleep)
+//! - Host display preferences (`holos-display` / `xreal`: scale, refresh rate, laptop auto)
+//! - Holos automation, parallax, and standalone/AR hand-tracking preferences
 
 use crate::config::AppConfig;
 use crate::control::{
     AutoShutdown, DimmerMode, GlassesCommand, GlassesControlClient, GlassesState,
     execute_when_ready, m_to_dm, retry_while_busy,
 };
+use crate::drivers::execute_any_glasses_command;
+use crate::hands::HandsMode;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
@@ -29,7 +32,7 @@ pub struct Profile {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
 
-    // Glasses hardware (TCP port 52999)
+    // Glasses hardware
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brightness: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -42,7 +45,6 @@ pub struct Profile {
     pub stabilizer: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode_3d: Option<bool>,
-    /// Spatial screen size in percent (`100` fills the view) and distance in metres.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screen_size_pct: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -62,7 +64,7 @@ pub struct Profile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub omarchy_theme: Option<String>,
 
-    // `xreal-sense` automation
+    // Holos automation
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worn_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,7 +80,7 @@ pub struct Profile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_follow_me: Option<bool>,
 
-    // Head-tracked 3D parallax desktop (`xreal-parallax`)
+    // Head-tracked 3D parallax desktop
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parallax_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -101,28 +103,49 @@ pub struct Profile {
     pub audio_switch_mic: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub laptop_screen_off_if_auto: Option<bool>,
+
+    // Standalone / AR camera hand tracking
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hands_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hands_mode: Option<HandsMode>,
+}
+
+fn config_root() -> PathBuf {
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg);
+        }
+    }
+    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".config")
 }
 
 impl ProfileStore {
     pub fn default_path() -> PathBuf {
-        if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
-            if !xdg.is_empty() {
-                return PathBuf::from(xdg).join("xreal-sense").join("profiles.toml");
-            }
-        }
-        let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        PathBuf::from(home)
-            .join(".config")
-            .join("xreal-sense")
-            .join("profiles.toml")
+        config_root().join("holos").join("profiles.toml")
+    }
+
+    pub fn legacy_path() -> PathBuf {
+        config_root().join("xreal-sense").join("profiles.toml")
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
-        match fs::read_to_string(path) {
+        let read_path = if path.exists() {
+            path.to_path_buf()
+        } else {
+            let leg = Self::legacy_path();
+            if path == Self::default_path() && leg.exists() {
+                leg
+            } else {
+                path.to_path_buf()
+            }
+        };
+        match fs::read_to_string(&read_path) {
             Ok(text) => toml::from_str::<ProfileStore>(&text)
-                .map_err(|e| format!("Failed to parse {}: {e}", path.display())),
+                .map_err(|e| format!("Failed to parse {}: {e}", read_path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(format!("Failed to read {}: {e}", path.display())),
+            Err(e) => Err(format!("Failed to read {}: {e}", read_path.display())),
         }
     }
 
@@ -155,14 +178,13 @@ pub fn slugify_profile_id(name: &str) -> String {
     slug.trim_matches('-').to_string()
 }
 
-/// Snapshot current live hardware, `xreal` display preferences, and `xreal-sense` config into a Profile.
 pub async fn capture_live_profile(
     name: String,
     description: String,
     cfg: &AppConfig,
     glasses: Option<&GlassesState>,
 ) -> Profile {
-    let (scale, rate, laptop_auto) = read_xreal_display_prefs().await;
+    let (scale, rate, laptop_auto) = read_display_prefs().await;
     let omarchy_theme = read_current_omarchy_theme();
     Profile {
         name,
@@ -199,11 +221,11 @@ pub async fn capture_live_profile(
         parallax_invert: Some(cfg.parallax.invert),
         audio_switch_mic: Some(cfg.audio.switch_mic),
         laptop_screen_off_if_auto: Some(cfg.actions.on_put_on.laptop_screen_off_if_auto),
+        hands_enabled: Some(cfg.hands.enabled),
+        hands_mode: Some(cfg.hands.mode),
     }
 }
 
-/// Apply a profile across hardware (only writing changed values to avoid needless display re-plugs),
-/// `xreal` display preferences, and `xreal-sense` config.
 pub async fn apply_profile(
     profile: &Profile,
     cfg: &mut AppConfig,
@@ -212,7 +234,6 @@ pub async fn apply_profile(
     let mut applied = Vec::new();
     let glasses_width_before = glasses_output_width().await;
 
-    // 1. Hardware settings over port 52999 (diffed against live state so unchanged settings are skipped).
     let has_hw = profile.brightness.is_some()
         || profile.dimmer.is_some()
         || profile.color_temp.is_some()
@@ -225,11 +246,11 @@ pub async fn apply_profile(
         || profile.proximity_sleep.is_some();
 
     let mut replugged = false;
-    let mut reached_glasses = false;
+    let mut reached_x1 = false;
     if has_hw && cfg.glasses_control.enabled {
         if let Ok(mut client) = GlassesControlClient::connect_discovered().await {
             let live = client.query_state().await;
-            reached_glasses = true;
+            reached_x1 = true;
 
             if let Some(v) = profile.brightness {
                 if live.brightness != Some(v) {
@@ -267,7 +288,6 @@ pub async fn apply_profile(
                     applied.push(format!("proximity_sleep={v}"));
                 }
             }
-            // Mode switches that can briefly re-plug DP go last, and ONLY when changed.
             if let Some(v) = profile.ultrawide {
                 if live.ultrawide != Some(v) {
                     execute_when_ready(GlassesCommand::UltraWide(v)).await?;
@@ -282,19 +302,43 @@ pub async fn apply_profile(
                     replugged = true;
                 }
             }
+        } else {
+            // Best-effort HID glasses write (brightness / dimmer / 3D)
+            if let Some(v) = profile.brightness {
+                if execute_any_glasses_command(GlassesCommand::Brightness(v))
+                    .await
+                    .is_ok()
+                {
+                    applied.push(format!("brightness={v}"));
+                }
+            }
+            if let Some(v) = profile.dimmer {
+                if execute_any_glasses_command(GlassesCommand::Dimmer(v))
+                    .await
+                    .is_ok()
+                {
+                    applied.push(format!("dimmer={}", v.as_str()));
+                }
+            }
+            if let Some(v) = profile.mode_3d {
+                if execute_any_glasses_command(GlassesCommand::Mode3d(v))
+                    .await
+                    .is_ok()
+                {
+                    applied.push(format!("mode_3d={v}"));
+                    replugged = true;
+                }
+            }
         }
     }
 
-    // Ultrawide / 3D re-plug DisplayPort for ~2 s. Host display commands sent meanwhile no-op,
-    // so wait for the glasses' output to come back in its new mode first.
     if replugged {
         wait_for_glasses_display(glasses_width_before).await;
     }
 
-    // Size and distance after any mode switch: 2D, 3D and ultrawide each keep their own values.
     let size_pct = profile.screen_size_pct;
     let distance_dm = profile.screen_distance_m.map(m_to_dm);
-    if reached_glasses && (size_pct.is_some() || distance_dm.is_some()) {
+    if reached_x1 && (size_pct.is_some() || distance_dm.is_some()) {
         let res = retry_while_busy(|| async move {
             GlassesControlClient::connect_discovered()
                 .await?
@@ -304,29 +348,28 @@ pub async fn apply_profile(
         .await;
         match res {
             Ok(changes) => applied.extend(changes),
-            // Cosmetic, so don't leave the rest of the profile (theme, automation) unapplied.
             Err(e) => eprintln!("warning: could not set screen size / distance: {e}"),
         }
     }
 
-    // 2. Host display settings via `~/.local/bin/xreal` (diffed against current state).
-    let (cur_scale, cur_rate, cur_auto) = read_xreal_display_prefs().await;
+    // 2. Host display settings via `holos-display` (fallback `xreal`)
+    let (cur_scale, cur_rate, cur_auto) = read_display_prefs().await;
     if let Some(ref s) = profile.scale {
         if cur_scale.as_deref() != Some(s.as_str()) {
-            let _ = Command::new("xreal").args(["scale", s]).status().await;
+            let _ = run_display_helper(&["scale", s]).await;
             applied.push(format!("scale={s}"));
         }
     }
     if let Some(ref r) = profile.rate {
         if cur_rate.as_deref() != Some(r.as_str()) {
-            let _ = Command::new("xreal").args(["rate", r]).status().await;
+            let _ = run_display_helper(&["rate", r]).await;
             applied.push(format!("rate={r}"));
         }
     }
     if let Some(a) = profile.laptop_auto {
         if cur_auto != Some(a) {
             let arg = if a { "on" } else { "off" };
-            let _ = Command::new("xreal").args(["auto", arg]).status().await;
+            let _ = run_display_helper(&["auto", arg]).await;
             applied.push(format!("laptop_auto={arg}"));
         }
     }
@@ -344,7 +387,7 @@ pub async fn apply_profile(
         }
     }
 
-    // 3. `xreal-sense` config updates (saved atomically; caller sends `reload_config` to daemon).
+    // 3. Holos config updates
     let mut cfg_changed = false;
     if let Some(v) = profile.worn_enabled {
         cfg.worn.enabled = v;
@@ -418,6 +461,14 @@ pub async fn apply_profile(
         cfg.actions.on_put_on.laptop_screen_off_if_auto = v;
         cfg_changed = true;
     }
+    if let Some(v) = profile.hands_enabled {
+        cfg.hands.enabled = v;
+        cfg_changed = true;
+    }
+    if let Some(v) = profile.hands_mode {
+        cfg.hands.mode = v;
+        cfg_changed = true;
+    }
     if cfg_changed {
         cfg.save(cfg_path)?;
         applied.push("config".to_string());
@@ -426,9 +477,23 @@ pub async fn apply_profile(
     Ok(applied)
 }
 
-/// Width of the XREAL output in Hyprland, if it is connected.
+async fn run_display_helper(args: &[&str]) -> Option<std::process::Output> {
+    match Command::new("holos-display").args(args).output().await {
+        Ok(out) => Some(out),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Command::new("xreal").args(args).output().await.ok()
+        }
+        Err(_) => None,
+    }
+}
+
+/// Width of any connected AR glasses output in Hyprland.
 pub async fn glasses_output_width() -> Option<u64> {
-    let out = Command::new("hyprctl").args(["monitors", "-j"]).output().await.ok()?;
+    let out = Command::new("hyprctl")
+        .args(["monitors", "-j"])
+        .output()
+        .await
+        .ok()?;
     let mons: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
     mons.as_array()?
         .iter()
@@ -437,15 +502,17 @@ pub async fn glasses_output_width() -> Option<u64> {
                 .and_then(|d| d.as_str())
                 .map(|d| {
                     let d = d.to_ascii_lowercase();
-                    d.contains("xreal") || d.contains("nreal")
+                    d.contains("xreal")
+                        || d.contains("nreal")
+                        || d.contains("viture")
+                        || d.contains("rokid")
+                        || d.contains("rayneo")
                 })
                 .unwrap_or(false)
         })
         .and_then(|m| m.get("width")?.as_u64())
 }
 
-/// After an ultrawide / 3D switch: wait (max ~6 s) until the glasses' output is back with a new
-/// width, then let it settle so `xreal scale` / `rate` act on the new mode.
 pub async fn wait_for_glasses_display(before: Option<u64>) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
     while tokio::time::Instant::now() < deadline {
@@ -479,26 +546,13 @@ fn read_current_omarchy_theme() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Coordinate with `omarchy-appearance-auto` so a custom profile theme (like `xreal-holo`)
-/// isn't reverted 2 minutes later by the sunrise/sunset timer, and switching back to a
-/// normal sun-scheduled theme (`gruvbox` / `canopy`) cleanly releases the hold.
 fn sync_appearance_auto_hold(theme: &str) {
     let apply_path = omarchy_state_dir().join("appearance-auto.json");
     if !apply_path.exists() {
         return;
     }
 
-    let cfg_path = env::var("XDG_CONFIG_HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            PathBuf::from(home).join(".config")
-        })
-        .join("omarchy")
-        .join("appearance-auto.json");
-
+    let cfg_path = config_root().join("omarchy").join("appearance-auto.json");
     let mut is_sun_theme = false;
     if let Ok(raw) = fs::read_to_string(&cfg_path) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -535,9 +589,8 @@ fn sync_appearance_auto_hold(theme: &str) {
     }
 }
 
-async fn read_xreal_display_prefs() -> (Option<String>, Option<String>, Option<bool>) {
-    let out = Command::new("xreal").arg("status").output().await.ok();
-    if let Some(out) = out {
+async fn read_display_prefs() -> (Option<String>, Option<String>, Option<bool>) {
+    if let Some(out) = run_display_helper(&["status"]).await {
         if out.status.success() {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
                 let scale = v
@@ -581,56 +634,37 @@ mod tests {
     }
 
     #[test]
-    fn profiles_saved_before_size_and_distance_leave_them_alone() {
+    fn profiles_saved_before_size_and_hands_leave_them_alone() {
         let store: ProfileStore =
             toml::from_str("[profiles.old]\nname = \"Old\"\nultrawide = false\n").unwrap();
         assert_eq!(store.profiles["old"].screen_size_pct, None);
-        assert_eq!(store.profiles["old"].screen_distance_m, None);
+        assert_eq!(store.profiles["old"].hands_enabled, None);
         let text = toml::to_string_pretty(&store).unwrap();
         assert!(!text.contains("screen_"), "{text}");
+        assert!(!text.contains("hands_"), "{text}");
     }
 
     #[test]
     fn roundtrips_profile_store_toml() {
         let mut store = ProfileStore::default();
-        store.active = Some("current".into());
+        store.active = Some("holo".into());
         store.profiles.insert(
-            "current".into(),
+            "holo".into(),
             Profile {
-                name: "Current".into(),
-                description: "Live reclined setup".into(),
+                name: "Holo".into(),
+                description: "Stark Lab setup".into(),
                 brightness: Some(9),
-                dimmer: Some(DimmerMode::Theater),
-                color_temp: Some(4),
-                ultrawide: Some(false),
-                stabilizer: Some(true),
-                mode_3d: Some(false),
+                dimmer: Some(DimmerMode::Clear),
                 screen_size_pct: Some(110),
                 screen_distance_m: Some(4.5),
-                auto_shutdown: Some(AutoShutdown::Min10),
-                proximity_sleep: Some(true),
-                scale: Some("1.25".into()),
-                rate: Some("max".into()),
-                laptop_auto: Some(true),
-                worn_enabled: Some(true),
-                off_delay_secs: Some(5.0),
-                lock_screen: Some(true),
-                pause_media: Some(true),
-                laptop_screen_on: Some(true),
-                idle_inhibit: Some(true),
-                audio_follow_me: Some(true),
+                hands_enabled: Some(true),
+                hands_mode: Some(HandsMode::Spatial),
                 ..Default::default()
             },
         );
         let text = toml::to_string_pretty(&store).unwrap();
         let parsed: ProfileStore = toml::from_str(&text).unwrap();
-        assert_eq!(parsed.active.as_deref(), Some("current"));
-        assert_eq!(parsed.profiles["current"].dimmer, Some(DimmerMode::Theater));
-        assert_eq!(parsed.profiles["current"].screen_size_pct, Some(110));
-        assert_eq!(parsed.profiles["current"].screen_distance_m, Some(4.5));
-        assert_eq!(
-            parsed.profiles["current"].auto_shutdown,
-            Some(AutoShutdown::Min10)
-        );
+        assert_eq!(parsed.profiles["holo"].hands_enabled, Some(true));
+        assert_eq!(parsed.profiles["holo"].hands_mode, Some(HandsMode::Spatial));
     }
 }

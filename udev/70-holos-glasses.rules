@@ -1,0 +1,21 @@
+# Holos multi-brand AR glasses non-root HID/USB access rules.
+# Install to /etc/udev/rules.d/70-holos-glasses.rules, then run:
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+
+# XREAL (Air, Air 2, Air 2 Pro, Air 2 Ultra, One, One Pro, 1S)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3318", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="3318", MODE="0660", TAG+="uaccess"
+
+# VITURE (One, Lite, Pro, Pro 2, Luma, Beast)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="35ca", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="35ca", MODE="0660", TAG+="uaccess"
+
+# Rokid (Air, Max, Max 2)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="04d2", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04d2", MODE="0660", TAG+="uaccess"
+
+# RayNeo / TCL (Air 1s, Air 2, Air 2s, Air 3, Air 3s, Air 4, GT)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1bbb", ATTRS{idProduct}=="af50", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1bbb", ATTRS{idProduct}=="af50", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3941", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="3941", MODE="0660", TAG+="uaccess"

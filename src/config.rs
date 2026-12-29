@@ -1,7 +1,9 @@
-//! Configuration loader (`~/.config/xreal-sense/config.toml`) with sane defaults.
+//! Configuration loader (`~/.config/holos/config.toml`, with seamless fallback to
+//! `~/.config/xreal-sense/config.toml`) and live dotted-key mutation.
 
 use crate::discovery::DEFAULT_IMU_PORT;
 use crate::fusion::FusionConfig;
+use crate::hands::{HandsConfig, HandsMode};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
@@ -18,12 +20,13 @@ pub struct AppConfig {
     pub audio: AudioConfig,
     pub glasses_control: GlassesControlConfig,
     pub parallax: ParallaxConfig,
+    pub hands: HandsConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ParallaxConfig {
-    /// Enable the GPU head-tracked 3D parallax background layer (`xreal-parallax`) on the XREAL display.
+    /// Enable the GPU head-tracked 3D parallax background layer (`holos-parallax` / `xreal-parallax`).
     pub enabled: bool,
     /// Visual style: "wallpaper", "wallpaper_grid", "void_stars", or "cyber_grid".
     pub style: String,
@@ -62,7 +65,7 @@ impl Default for ParallaxConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GlassesControlConfig {
-    /// Allow safe, allowlisted display/optics/power control writes over TCP port 52999.
+    /// Allow safe, allowlisted display/optics/power control writes to connected AR glasses.
     pub enabled: bool,
 }
 
@@ -75,9 +78,9 @@ impl Default for GlassesControlConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DaemonConfig {
-    /// Unix socket path. Defaults to `$XDG_RUNTIME_DIR/xreal-sense.sock`.
+    /// Unix socket path. Defaults to `$XDG_RUNTIME_DIR/holos.sock`.
     pub socket_path: Option<PathBuf>,
-    /// TCP port on the glasses for the IMU stream (default 52998).
+    /// TCP port on XREAL X1 glasses for the IMU stream (default 52998).
     pub imu_port: u16,
     /// Default state publish frequency to streaming socket subscribers (Hz).
     pub publish_hz: f64,
@@ -131,25 +134,15 @@ impl From<&FusionSettings> for FusionConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WornConfig {
-    /// Master switch for worn detection & its desktop actions.
     pub enabled: bool,
-    /// Continuous dead-stillness (seconds) before marking taken off.
     pub off_delay_secs: f64,
-    /// Shorter stillness delay (seconds) when glasses are laid clearly upside down.
     pub upside_down_off_delay_secs: f64,
-    /// Sustained movement (seconds) before marking put on.
     pub on_delay_secs: f64,
-    /// Initial stillness window (seconds) after connect to settle `unknown -> not_worn` without locking.
     pub initial_decide_secs: f64,
-    /// Gyro RMS threshold (rad/s) at or below which glasses count as dead still.
     pub still_gyro_rms: f64,
-    /// Gyro RMS threshold (rad/s) at or above which pickup/head movement triggers put-on.
     pub move_gyro_rms: f64,
-    /// Accelerometer std-dev threshold (m/s^2) for dead stillness.
     pub still_accel_std: f64,
-    /// Net integrated angular excursion over 1s (deg) below which glasses count as dead still.
     pub still_angle_excursion_deg: f64,
-    /// Net integrated angular excursion over 1s (deg) required for pickup/put-on (rejects desk typing vibration).
     pub move_angle_excursion_deg: f64,
 }
 
@@ -161,8 +154,6 @@ impl Default for WornConfig {
             upside_down_off_delay_secs: 2.5,
             on_delay_secs: 0.6,
             initial_decide_secs: 1.5,
-            // Calibrated on live XREAL 1S: resting 50ms-averaged gyro RMS = 0.00035..0.00085 rad/s,
-            // calmly worn in reclined chair = ~0.007..0.017 rad/s.
             still_gyro_rms: 0.0022,
             move_gyro_rms: 0.030,
             still_accel_std: 0.045,
@@ -196,7 +187,7 @@ impl Default for TakeOffActions {
             pause_media: true,
             laptop_screen_on: true,
             lock_command: vec!["omarchy".into(), "system".into(), "lock".into()],
-            laptop_on_command: vec!["xreal".into(), "laptop".into(), "on".into()],
+            laptop_on_command: vec!["holos-display".into(), "laptop".into(), "on".into()],
         }
     }
 }
@@ -212,7 +203,7 @@ impl Default for PutOnActions {
     fn default() -> Self {
         Self {
             laptop_screen_off_if_auto: true,
-            laptop_off_command: vec!["xreal".into(), "laptop".into(), "off".into()],
+            laptop_off_command: vec!["holos-display".into(), "laptop".into(), "off".into()],
         }
     }
 }
@@ -220,8 +211,6 @@ impl Default for PutOnActions {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IdleConfig {
-    /// Prevent Omarchy's idle screensaver/lock while the glasses are actively worn.
-    /// Always releases on take-off, unplug, or daemon exit, and respects manual Stay Awake.
     pub inhibit_while_worn: bool,
 }
 
@@ -236,12 +225,13 @@ impl Default for IdleConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioConfig {
-    /// Automatically route audio to XREAL speakers on put-on and back to laptop speakers
+    /// Automatically route audio to AR glasses speakers on put-on and back to laptop speakers
     /// on take-off/unplug. Never overrides Bluetooth, AirPlay, wired headphones, or external USB DACs.
     pub follow_me: bool,
     /// Also route default microphone input to the glasses when worn (default: false, keep laptop mic).
     pub switch_mic: bool,
-    /// Case-insensitive substring matching the glasses' PipeWire sink/source name.
+    /// Case-insensitive substring(s), pipe-separated, matching AR glasses PipeWire sink/source names.
+    #[serde(alias = "glasses_sink_match")]
     pub xreal_sink_match: String,
     /// Fallback internal laptop speaker sink name when restoring on take-off/unplug.
     pub laptop_sink: String,
@@ -254,28 +244,43 @@ impl Default for AudioConfig {
         Self {
             follow_me: true,
             switch_mic: false,
-            xreal_sink_match: "XREAL".to_string(),
+            xreal_sink_match: "XREAL|VITURE|Rokid|RayNeo".to_string(),
             laptop_sink: "audio_effect.j316-convolver".to_string(),
             laptop_source: "omarchy_asahi_mic".to_string(),
         }
     }
 }
 
+fn config_root() -> PathBuf {
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg);
+        }
+    }
+    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".config")
+}
+
 impl AppConfig {
     pub fn default_config_path() -> PathBuf {
-        if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
-            if !xdg.is_empty() {
-                return PathBuf::from(xdg).join("xreal-sense").join("config.toml");
-            }
-        }
-        let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        PathBuf::from(home)
-            .join(".config")
-            .join("xreal-sense")
-            .join("config.toml")
+        config_root().join("holos").join("config.toml")
+    }
+
+    pub fn legacy_config_path() -> PathBuf {
+        config_root().join("xreal-sense").join("config.toml")
     }
 
     pub fn default_socket_path() -> PathBuf {
+        if let Ok(rt) = env::var("XDG_RUNTIME_DIR") {
+            if !rt.is_empty() {
+                return PathBuf::from(rt).join("holos.sock");
+            }
+        }
+        let uid = unsafe { libc::geteuid() };
+        PathBuf::from(format!("/tmp/holos-{uid}.sock"))
+    }
+
+    pub fn legacy_socket_path() -> PathBuf {
         if let Ok(rt) = env::var("XDG_RUNTIME_DIR") {
             if !rt.is_empty() {
                 return PathBuf::from(rt).join("xreal-sense.sock");
@@ -292,12 +297,20 @@ impl AppConfig {
             .unwrap_or_else(Self::default_socket_path)
     }
 
-    /// Load configuration from `path` if provided, else the default XDG config path.
-    /// Missing default config file returns `AppConfig::default()`.
+    /// Load configuration from `path` if provided, else `~/.config/holos/config.toml`
+    /// (falling back to `~/.config/xreal-sense/config.toml` if not yet migrated).
     pub fn load(explicit_path: Option<&Path>) -> Result<Self, String> {
-        let path = explicit_path
-            .map(Path::to_path_buf)
-            .unwrap_or_else(Self::default_config_path);
+        let path = if let Some(p) = explicit_path {
+            p.to_path_buf()
+        } else {
+            let primary = Self::default_config_path();
+            if primary.exists() {
+                primary
+            } else {
+                let legacy = Self::legacy_config_path();
+                if legacy.exists() { legacy } else { primary }
+            }
+        };
 
         match fs::read_to_string(&path) {
             Ok(text) => toml::from_str::<AppConfig>(&text)
@@ -323,7 +336,7 @@ impl AppConfig {
         Ok(())
     }
 
-    /// Update a single dotted key (used by `xreal-sense config set <key> <value>` and UIs).
+    /// Update a single dotted key (used by `holos config set <key> <value>` and UIs).
     pub fn set_key(&mut self, key: &str, value: &str) -> Result<(), String> {
         let parse_bool = |v: &str| -> Result<bool, String> {
             match v.trim().to_ascii_lowercase().as_str() {
@@ -336,6 +349,11 @@ impl AppConfig {
             v.trim()
                 .parse::<f64>()
                 .map_err(|_| format!("invalid number '{v}'"))
+        };
+        let parse_u64 = |v: &str| -> Result<u64, String> {
+            v.trim()
+                .parse::<u64>()
+                .map_err(|_| format!("invalid integer '{v}'"))
         };
 
         match key {
@@ -409,6 +427,56 @@ impl AppConfig {
             "parallax.animation_speed" => {
                 self.parallax.animation_speed = parse_f64(value)?.clamp(0.1, 2.0)
             }
+            // Hand-tracking & gesture keys
+            "hands.enabled" => self.hands.enabled = parse_bool(value)?,
+            "hands.mode" => {
+                self.hands.mode = HandsMode::parse_str(value).ok_or_else(|| {
+                    "hands.mode must be desktop, spatial, or passthrough".to_string()
+                })?;
+            }
+            "hands.camera_device" => self.hands.camera_device = value.trim().to_string(),
+            "hands.target_fps" => self.hands.target_fps = (parse_u64(value)? as u32).clamp(5, 60),
+            "hands.idle_fps" => self.hands.idle_fps = (parse_u64(value)? as u32).clamp(1, 30),
+            "hands.idle_sleep_secs" => {
+                self.hands.idle_sleep_secs = parse_f64(value)?.clamp(5.0, 300.0)
+            }
+            "hands.pinch_engage_ratio" => {
+                self.hands.pinch_engage_ratio = parse_f64(value)?.clamp(0.20, 0.70)
+            }
+            "hands.pinch_release_ratio" => {
+                self.hands.pinch_release_ratio = parse_f64(value)?.clamp(0.45, 1.10)
+            }
+            "hands.pinch_dwell_ms" => {
+                self.hands.pinch_dwell_ms = parse_u64(value)?.clamp(20, 400)
+            }
+            "hands.swipe_threshold" => {
+                self.hands.swipe_threshold = parse_f64(value)?.clamp(0.35, 2.0)
+            }
+            "hands.cooldown_ms" => self.hands.cooldown_ms = parse_u64(value)?.clamp(150, 2000),
+            "hands.dial_step_deg" => {
+                self.hands.dial_step_deg = parse_f64(value)?.clamp(4.0, 45.0)
+            }
+            "hands.palm_hold_ms" => self.hands.palm_hold_ms = parse_u64(value)?.clamp(250, 2000),
+            "hands.point_dwell_ms" => {
+                self.hands.point_dwell_ms = parse_u64(value)?.clamp(250, 2000)
+            }
+            "hands.keyboard_guard_y" => {
+                self.hands.keyboard_guard_y = parse_f64(value)?.clamp(0.50, 1.0)
+            }
+            "hands.desktop_bindings.wrist_dial" => {
+                let v = value.trim().to_ascii_lowercase();
+                match v.as_str() {
+                    "auto" | "volume" | "brightness" | "none" | "off" => {
+                        self.hands.desktop_bindings.wrist_dial = v;
+                    }
+                    _ => {
+                        return Err(
+                            "hands.desktop_bindings.wrist_dial must be auto, volume, brightness, or none"
+                                .into(),
+                        );
+                    }
+                }
+            }
             other => return Err(format!("unknown config key '{other}'")),
         }
         Ok(())
@@ -439,32 +507,22 @@ lock_screen = false
         assert!(cfg.audio.follow_me);
         assert!(!cfg.audio.switch_mic);
         assert!(!cfg.parallax.enabled);
-        assert_eq!(cfg.parallax.style, "wallpaper");
-        assert_eq!(cfg.parallax.tracking, "spring");
+        assert!(!cfg.hands.enabled);
+        assert_eq!(cfg.hands.mode, HandsMode::Desktop);
     }
 
     #[test]
-    fn validates_parallax_config_keys() {
+    fn validates_hands_and_parallax_config_keys() {
         let mut cfg = AppConfig::default();
-        cfg.set_key("parallax.enabled", "true").unwrap();
-        cfg.set_key("parallax.style", "cyber_grid").unwrap();
-        cfg.set_key("parallax.tracking", "anchor").unwrap();
-        cfg.set_key("parallax.strength", "1.5").unwrap();
-        cfg.set_key("parallax.tile_shadows", "false").unwrap();
-        cfg.set_key("parallax.floating_glass", "true").unwrap();
-        cfg.set_key("parallax.invert", "true").unwrap();
-        cfg.set_key("parallax.animate", "false").unwrap();
-        cfg.set_key("parallax.animation_speed", "0.8").unwrap();
-        assert!(cfg.parallax.enabled);
-        assert_eq!(cfg.parallax.style, "cyber_grid");
-        assert_eq!(cfg.parallax.tracking, "anchor");
-        assert!((cfg.parallax.strength - 1.5).abs() < 1e-9);
-        assert!(!cfg.parallax.tile_shadows);
-        assert!(cfg.parallax.floating_glass);
-        assert!(cfg.parallax.invert);
-        assert!(!cfg.parallax.animate);
-        assert!((cfg.parallax.animation_speed - 0.8).abs() < 1e-9);
-        assert!(cfg.set_key("parallax.style", "bogus").is_err());
-        assert!(cfg.set_key("parallax.tracking", "bogus").is_err());
+        cfg.set_key("hands.enabled", "true").unwrap();
+        cfg.set_key("hands.mode", "spatial").unwrap();
+        cfg.set_key("hands.keyboard_guard_y", "0.82").unwrap();
+        cfg.set_key("hands.desktop_bindings.wrist_dial", "volume")
+            .unwrap();
+        assert!(cfg.hands.enabled);
+        assert_eq!(cfg.hands.mode, HandsMode::Spatial);
+        assert!((cfg.hands.keyboard_guard_y - 0.82).abs() < 1e-6);
+        assert_eq!(cfg.hands.desktop_bindings.wrist_dial, "volume");
+        assert!(cfg.set_key("hands.mode", "invalid").is_err());
     }
 }

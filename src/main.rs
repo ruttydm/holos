@@ -1,4 +1,16 @@
 use clap::{Parser, Subcommand};
+use holos::config::AppConfig;
+use holos::control::{
+    AutoShutdown, DimmerMode, GlassesCommand, GlassesControlClient, GlassesState, ScreenStepResult,
+    dm_to_m, execute_when_ready, parse_distance_dm, parse_screen_step, parse_size_pct,
+};
+use holos::daemon::run_daemon;
+use holos::drivers::{
+    discover_all, execute_any_glasses_command, query_any_glasses_state, supported_catalog,
+};
+use holos::hands::{HandsMode, default_models_dir, models_ready, setup_models, v4l2};
+use holos::probe::{ProbeOptions, default_probe_port, run_probe};
+use holos::profiles::{ProfileStore, apply_profile, capture_live_profile, slugify_profile_id};
 use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -7,27 +19,19 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::time::timeout;
-use xreal_sense::config::AppConfig;
-use xreal_sense::control::{
-    AutoShutdown, DimmerMode, GlassesCommand, GlassesControlClient, GlassesState, ScreenStepResult,
-    dm_to_m, execute_when_ready, parse_distance_dm, parse_screen_step, parse_size_pct,
-};
-use xreal_sense::daemon::run_daemon;
-use xreal_sense::probe::{ProbeOptions, default_probe_port, run_probe};
-use xreal_sense::profiles::{ProfileStore, apply_profile, capture_live_profile, slugify_profile_id};
 
 #[derive(Parser)]
 #[command(
-    name = "xreal-sense",
+    name = "holos",
     version,
-    about = "Background IMU sensor & worn-detection service for XREAL 1S / One series glasses"
+    about = "Unified multi-brand AR glasses daemon, standalone camera hand-gesture engine, and spatial platform"
 )]
 struct Cli {
-    /// Override path to Unix socket (default: $XDG_RUNTIME_DIR/xreal-sense.sock)
+    /// Override path to Unix socket (default: $XDG_RUNTIME_DIR/holos.sock)
     #[arg(long, global = true)]
     socket: Option<PathBuf>,
 
-    /// Override path to config.toml (default: ~/.config/xreal-sense/config.toml)
+    /// Override path to config.toml (default: ~/.config/holos/config.toml)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
@@ -37,9 +41,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run the background daemon
+    /// Run the unified Holos background daemon (`holosd.service`)
     Daemon,
-    /// Print current glasses sensor and worn status from the running daemon
+    /// Print current glasses, worn, pose, and hand-tracking status from the daemon
     Status {
         /// Human-readable summary instead of JSON
         #[arg(long, short = 'H')]
@@ -53,7 +57,7 @@ enum Commands {
         /// Target update rate in Hz (0 for events only)
         #[arg(long)]
         rate: Option<f64>,
-        /// Only emit discrete events (connected, disconnected, worn_changed, ...)
+        /// Only emit discrete events (connected, disconnected, worn_changed, gesture_triggered, ...)
         #[arg(long)]
         events_only: bool,
         /// Live human-readable single-line readout instead of JSON lines
@@ -64,22 +68,38 @@ enum Commands {
     Recenter,
     /// Reset online gyro bias estimation on the running daemon
     Recalibrate,
-    /// Read or update configuration (`xreal-sense config [get|set]`)
+    /// Read or update Holos configuration (`holos config [get|set]`)
     Config {
         #[command(subcommand)]
         action: Option<ConfigCmd>,
     },
-    /// Query or safely control XREAL 1S hardware settings over TCP port 52999
+    /// Query or safely control connected AR glasses hardware (XREAL, VITURE, Rokid, RayNeo)
     Glasses {
         #[command(subcommand)]
         action: GlassesCmd,
     },
-    /// Manage named presets (optics, spatial mode, display & automation)
+    /// Control standalone & AR camera hand-tracking and gestures (works with or without glasses)
+    Hands {
+        #[command(subcommand)]
+        action: HandsCmd,
+    },
+    /// Inspect supported multi-brand AR glasses drivers and currently detected hardware
+    Drivers {
+        #[command(subcommand)]
+        action: Option<DriversCmd>,
+    },
+    /// Manage named presets (optics, spatial mode, display, parallax & hand tracking)
     Profile {
         #[command(subcommand)]
         action: ProfileCmd,
     },
-    /// Read-only live diagnostic probe directly against the glasses' TCP stream
+    /// Launch a 3D/2.5D Holofact via `holofact-view`
+    View {
+        /// Arguments forwarded directly to `holofact-view`
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Read-only live diagnostic probe against an XREAL X1 TCP stream
     Probe {
         /// Capture duration in seconds
         #[arg(long, short = 'd', default_value_t = 5.0)]
@@ -109,76 +129,115 @@ enum ConfigCmd {
     },
     /// Update a config key, save config.toml, and hot-reload the running daemon
     Set {
-        /// Dotted key (e.g. worn.off_delay_secs, idle.inhibit_while_worn, worn.preset)
+        /// Dotted key (e.g. hands.enabled, hands.mode, worn.off_delay_secs, parallax.style)
         key: String,
-        /// New value (boolean, number, or preset name)
+        /// New value
         value: String,
     },
 }
 
 #[derive(Subcommand)]
 enum GlassesCmd {
-    /// Query live XREAL 1S hardware settings and device info over port 52999
+    /// Query live hardware settings and device info from connected AR glasses
     Status {
-        /// Human-readable summary instead of JSON
         #[arg(long, short = 'H')]
         human: bool,
-        /// Pretty-print JSON output
         #[arg(long)]
         pretty: bool,
     },
     /// Set one allowlisted glasses hardware setting
     Set {
-        /// Setting: brightness, dimmer, color-temp, size, distance, ultrawide, stabilizer, mode-3d, auto-shutdown, proximity-sleep
         setting: String,
-        /// Target value (e.g. 0..9, clear|shade|theater, 0..8, 80..130 (% size), 1..10 (m distance), on|off, 30s|5m|10m|20m|1h|never)
         value: String,
-        /// Show Omarchy native OSD feedback after applying (brightness / dimmer / size / distance)
         #[arg(long)]
         osd: bool,
     },
-    /// Step a numeric glasses setting cleanly (ideal for keyboard brightness keys)
+    /// Step a numeric glasses setting cleanly (ideal for keyboard keys & wrist dial)
     Step {
-        /// Setting: brightness, dimmer, size (5 % steps) or distance (0.5 m steps)
         setting: String,
-        /// Direction/target: up, down, min, max, or an amount (brightness +1, size -10, distance +0.1)
         #[arg(allow_negative_numbers = true)]
         direction: String,
-        /// Show Omarchy native OSD feedback
         #[arg(long)]
         osd: bool,
     },
-    /// Recenter the glasses' X1 spatial screen and host relative pose
+    /// Recenter the glasses' spatial view and host relative pose
     Recenter,
 }
 
 #[derive(Subcommand)]
-enum ProfileCmd {
-    /// List saved profiles
-    List {
-        /// Output JSON instead of a human-readable summary
+enum HandsCmd {
+    /// Show current hand-tracking state, camera status, and model availability
+    Status {
+        #[arg(long, short = 'H')]
+        human: bool,
+    },
+    /// Enable camera hand tracking (works standalone on bare laptop or with glasses)
+    On {
+        /// Interaction mode: desktop, spatial, or passthrough
+        #[arg(long)]
+        mode: Option<String>,
+        /// Also persist enabled state to config.toml
+        #[arg(long)]
+        save: bool,
+    },
+    /// Disable camera hand tracking immediately (releases webcam & turns LED off)
+    Off {
+        #[arg(long)]
+        save: bool,
+    },
+    /// Toggle camera hand tracking on/off (ideal for a Hyprland hotkey)
+    Toggle {
+        #[arg(long)]
+        osd: bool,
+    },
+    /// Switch hand gesture mode: desktop (laptop shortcuts), spatial (3D CAD/Holofacts), passthrough
+    Mode {
+        mode: String,
+        #[arg(long)]
+        save: bool,
+    },
+    /// Download Apache-2.0 MediaPipe ONNX hand models (~7.8 MB) to ~/.local/share/holos/models
+    Setup,
+    /// List available V4L2 capture cameras
+    Devices {
         #[arg(long)]
         json: bool,
     },
-    /// Capture current live glasses, display, and automation settings as a named profile
+    /// Live terminal visualizer for hands, pinch ratio, and detected gestures
+    Test,
+}
+
+#[derive(Subcommand)]
+enum DriversCmd {
+    /// List all supported multi-brand AR glasses models (XREAL, VITURE, Rokid, RayNeo)
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Detect currently attached AR glasses across USB Ethernet and USB HID
+    Detect {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProfileCmd {
+    List {
+        #[arg(long)]
+        json: bool,
+    },
     Save {
-        /// Display name for the profile (e.g. "Current", "Theater", "Deep Work")
         name: String,
-        /// Optional short description
         #[arg(long, short = 'd', default_value = "")]
         description: String,
-        /// Optional explicit slug ID (default: derived from name)
         #[arg(long)]
         id: Option<String>,
     },
-    /// Apply a saved profile (only writes changed hardware/display settings)
     Apply {
-        /// Profile ID or name
         id: String,
     },
-    /// Delete a saved profile
     Delete {
-        /// Profile ID
         id: String,
     },
 }
@@ -195,7 +254,7 @@ async fn main() -> ExitCode {
     let mut cfg = match AppConfig::load(cli.config.as_deref()) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("xreal-sense: {e}");
+            eprintln!("holos: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -216,7 +275,10 @@ async fn main() -> ExitCode {
         Commands::Recalibrate => cmd_simple(&sock_path, "recalibrate").await,
         Commands::Config { action } => cmd_config(action, &mut cfg, &cfg_path, &sock_path).await,
         Commands::Glasses { action } => cmd_glasses(action, &cfg, &sock_path).await,
+        Commands::Hands { action } => cmd_hands(action, &mut cfg, &cfg_path, &sock_path).await,
+        Commands::Drivers { action } => cmd_drivers(action, cfg.daemon.imu_port),
         Commands::Profile { action } => cmd_profile(action, &mut cfg, &cfg_path, &sock_path).await,
+        Commands::View { args } => cmd_view(&args).await,
         Commands::Probe {
             duration,
             host,
@@ -238,25 +300,31 @@ async fn main() -> ExitCode {
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("xreal-sense: {e}");
+            eprintln!("holos: {e}");
             ExitCode::FAILURE
         }
     }
 }
 
 async fn connect_daemon(sock_path: &PathBuf) -> Result<UnixStream, String> {
-    timeout(Duration::from_secs(2), UnixStream::connect(sock_path))
-        .await
-        .map_err(|_| format!("Timed out connecting to {}", sock_path.display()))?
-        .map_err(|e| {
-            format!(
-                "Cannot connect to daemon at {} ({e}). Is xreal-sense.service running?",
-                sock_path.display()
-            )
-        })
+    if let Ok(Ok(stream)) = timeout(Duration::from_secs(2), UnixStream::connect(sock_path)).await {
+        return Ok(stream);
+    }
+    // Seamless fallback to legacy socket path if an older daemon is still running.
+    let legacy = AppConfig::legacy_socket_path();
+    if &legacy != sock_path {
+        if let Ok(Ok(stream)) = timeout(Duration::from_secs(1), UnixStream::connect(&legacy)).await
+        {
+            return Ok(stream);
+        }
+    }
+    Err(format!(
+        "Cannot connect to Holos daemon at {}. Is holosd.service running?",
+        sock_path.display()
+    ))
 }
 
-async fn cmd_status(sock_path: &PathBuf, human: bool, pretty: bool) -> Result<(), String> {
+async fn read_daemon_state(sock_path: &PathBuf) -> Result<serde_json::Value, String> {
     let stream = connect_daemon(sock_path).await?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -264,22 +332,21 @@ async fn cmd_status(sock_path: &PathBuf, human: bool, pretty: bool) -> Result<()
         .await
         .map_err(|_| "Timed out reading status from daemon".to_string())?
         .map_err(|e| format!("Read error: {e}"))?;
-
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Err("Daemon closed connection without returning status".to_string());
     }
+    serde_json::from_str(trimmed).map_err(|e| format!("Invalid JSON: {e}"))
+}
 
+async fn cmd_status(sock_path: &PathBuf, human: bool, pretty: bool) -> Result<(), String> {
+    let v = read_daemon_state(sock_path).await?;
     if human {
-        let v: serde_json::Value =
-            serde_json::from_str(trimmed).map_err(|e| format!("Invalid JSON: {e}"))?;
         print_human_status(&v);
     } else if pretty {
-        let v: serde_json::Value =
-            serde_json::from_str(trimmed).map_err(|e| format!("Invalid JSON: {e}"))?;
         println!("{}", serde_json::to_string_pretty(&v).unwrap());
     } else {
-        println!("{trimmed}");
+        println!("{}", serde_json::to_string(&v).unwrap());
     }
     Ok(())
 }
@@ -341,14 +408,13 @@ async fn cmd_watch(
                 }
             }
         } else {
-            // Skip internal subscribe ack when streaming NDJSON so every output line is state/event.
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
                 if v["type"].as_str() == Some("ack") {
                     continue;
                 }
             }
             if writeln!(stdout, "{trimmed}").is_err() {
-                break; // broken pipe
+                break;
             }
             let _ = stdout.flush();
         }
@@ -359,12 +425,12 @@ async fn cmd_watch(
     Ok(())
 }
 
-async fn cmd_simple(sock_path: &PathBuf, cmd: &str) -> Result<(), String> {
+async fn send_daemon_json(sock_path: &PathBuf, payload: &serde_json::Value, expect_cmd: &str) -> Result<(), String> {
     let stream = connect_daemon(sock_path).await?;
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
 
-    let req = format!("{{\"cmd\":\"{cmd}\"}}\n");
+    let req = format!("{payload}\n");
     w.write_all(req.as_bytes())
         .await
         .map_err(|e| format!("Write error: {e}"))?;
@@ -380,9 +446,8 @@ async fn cmd_simple(sock_path: &PathBuf, cmd: &str) -> Result<(), String> {
             break;
         }
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
-            if v["type"].as_str() == Some("ack") && v["cmd"].as_str() == Some(cmd) {
+            if v["type"].as_str() == Some("ack") && v["cmd"].as_str() == Some(expect_cmd) {
                 if v["ok"].as_bool() == Some(true) {
-                    println!("{{\"ok\":true,\"cmd\":\"{cmd}\"}}");
                     return Ok(());
                 }
                 return Err(v["error"]
@@ -395,31 +460,379 @@ async fn cmd_simple(sock_path: &PathBuf, cmd: &str) -> Result<(), String> {
     Err("Did not receive ack from daemon".to_string())
 }
 
+async fn cmd_simple(sock_path: &PathBuf, cmd: &str) -> Result<(), String> {
+    send_daemon_json(sock_path, &serde_json::json!({ "cmd": cmd }), cmd).await?;
+    println!("{{\"ok\":true,\"cmd\":\"{cmd}\"}}");
+    Ok(())
+}
+
 async fn try_notify_daemon(sock_path: &PathBuf, cmd: &str) -> bool {
-    let Ok(stream) = connect_daemon(sock_path).await else {
-        return false;
-    };
-    let (r, mut w) = stream.into_split();
-    let mut reader = BufReader::new(r);
-    let req = format!("{{\"cmd\":\"{cmd}\"}}\n");
-    if w.write_all(req.as_bytes()).await.is_err() {
-        return false;
-    }
-    let mut line = String::new();
-    for _ in 0..8 {
-        line.clear();
-        match timeout(Duration::from_secs(1), reader.read_line(&mut line)).await {
-            Ok(Ok(n)) if n > 0 => {
+    send_daemon_json(sock_path, &serde_json::json!({ "cmd": cmd }), cmd)
+        .await
+        .is_ok()
+}
+
+async fn cmd_hands(
+    action: HandsCmd,
+    cfg: &mut AppConfig,
+    cfg_path: &std::path::Path,
+    sock_path: &PathBuf,
+) -> Result<(), String> {
+    match action {
+        HandsCmd::Status { human } => {
+            let state = read_daemon_state(sock_path).await.ok();
+            let cams = v4l2::list_cameras();
+            let ready = models_ready();
+            let hands_val = state
+                .as_ref()
+                .and_then(|v| v.get("hands").cloned())
+                .unwrap_or_else(|| {
+                    serde_json::json!({
+                        "enabled": cfg.hands.enabled,
+                        "active": false,
+                        "mode": cfg.hands.mode.as_str(),
+                        "source": "none",
+                        "fps": 0.0,
+                        "sleeping": false,
+                        "models_ready": ready,
+                        "hands": [],
+                        "gesture": {"kind":"none","active":false}
+                    })
+                });
+            if human {
+                println!(
+                    "Holos Hands  : {} (mode={}, source={}, fps={:.1}{})",
+                    if hands_val["enabled"].as_bool().unwrap_or(false) {
+                        "ON"
+                    } else {
+                        "OFF"
+                    },
+                    hands_val["mode"].as_str().unwrap_or("desktop"),
+                    hands_val["source"].as_str().unwrap_or("none"),
+                    hands_val["fps"].as_f64().unwrap_or(0.0),
+                    if hands_val["sleeping"].as_bool().unwrap_or(false) {
+                        ", sleeping 5Hz"
+                    } else {
+                        ""
+                    }
+                );
+                println!(
+                    "Models       : {} ({})",
+                    if ready { "ready" } else { "missing — run `holos hands setup`" },
+                    default_models_dir().display()
+                );
+                println!(
+                    "Cameras      : {}",
+                    if cams.is_empty() {
+                        "none detected".into()
+                    } else {
+                        cams.iter()
+                            .map(|c| format!("{} ({} [{}])", c.path, c.card, c.formats.join("/")))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }
+                );
+                if let Some(err) = hands_val.get("error").and_then(|e| e.as_str()) {
+                    println!("Error        : {err}");
+                }
+            } else {
+                let out = serde_json::json!({
+                    "hands": hands_val,
+                    "models_ready": ready,
+                    "models_dir": default_models_dir(),
+                    "cameras": cams,
+                });
+                println!("{out}");
+            }
+            Ok(())
+        }
+        HandsCmd::On { mode, save } => {
+            let parsed_mode = match mode {
+                Some(ref s) => Some(
+                    HandsMode::parse_str(s)
+                        .ok_or_else(|| format!("invalid mode '{s}' (use desktop, spatial, or passthrough)"))?,
+                ),
+                None => None,
+            };
+            if save {
+                cfg.hands.enabled = true;
+                if let Some(m) = parsed_mode {
+                    cfg.hands.mode = m;
+                }
+                cfg.save(cfg_path)?;
+            }
+            let payload = serde_json::json!({
+                "cmd": "hands_set",
+                "enabled": true,
+                "mode": parsed_mode,
+            });
+            let daemon_ok = send_daemon_json(sock_path, &payload, "hands_set")
+                .await
+                .is_ok();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "enabled": true,
+                    "mode": parsed_mode.unwrap_or(cfg.hands.mode).as_str(),
+                    "models_ready": models_ready(),
+                    "daemon_updated": daemon_ok,
+                })
+            );
+            Ok(())
+        }
+        HandsCmd::Off { save } => {
+            if save {
+                cfg.hands.enabled = false;
+                cfg.save(cfg_path)?;
+            }
+            let payload = serde_json::json!({
+                "cmd": "hands_set",
+                "enabled": false,
+            });
+            let daemon_ok = send_daemon_json(sock_path, &payload, "hands_set")
+                .await
+                .is_ok();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "enabled": false,
+                    "daemon_updated": daemon_ok,
+                })
+            );
+            Ok(())
+        }
+        HandsCmd::Toggle { osd } => {
+            let currently = read_daemon_state(sock_path)
+                .await
+                .ok()
+                .and_then(|v| v["hands"]["enabled"].as_bool())
+                .unwrap_or(cfg.hands.enabled);
+            let next = !currently;
+            let payload = serde_json::json!({
+                "cmd": "hands_set",
+                "enabled": next,
+            });
+            send_daemon_json(sock_path, &payload, "hands_set").await?;
+            if osd {
+                let msg = if next {
+                    format!("Holos Hands: ON ({})", cfg.hands.mode.as_str())
+                } else {
+                    "Holos Hands: OFF".to_string()
+                };
+                spawn_detached("omarchy", &["osd", "-i", "display", "-m", &msg]);
+            }
+            println!("{}", serde_json::json!({ "ok": true, "enabled": next }));
+            Ok(())
+        }
+        HandsCmd::Mode { mode, save } => {
+            let parsed = HandsMode::parse_str(&mode)
+                .ok_or_else(|| format!("invalid mode '{mode}' (use desktop, spatial, or passthrough)"))?;
+            if save {
+                cfg.hands.mode = parsed;
+                cfg.save(cfg_path)?;
+            }
+            let payload = serde_json::json!({
+                "cmd": "hands_set",
+                "mode": parsed,
+            });
+            let daemon_ok = send_daemon_json(sock_path, &payload, "hands_set")
+                .await
+                .is_ok();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "mode": parsed.as_str(),
+                    "daemon_updated": daemon_ok,
+                })
+            );
+            Ok(())
+        }
+        HandsCmd::Setup => {
+            let dir = setup_models().await?;
+            // Notify running daemon so `models_ready` refreshes and auto-starts if hands were enabled.
+            let daemon_reloaded = send_daemon_json(
+                sock_path,
+                &serde_json::json!({ "cmd": "reload_config" }),
+                "reload_config",
+            )
+            .await
+            .is_ok();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "models_dir": dir,
+                    "models_ready": models_ready(),
+                    "daemon_reloaded": daemon_reloaded,
+                })
+            );
+            Ok(())
+        }
+        HandsCmd::Devices { json } => {
+            let cams = v4l2::list_cameras();
+            if json {
+                println!("{}", serde_json::to_string(&cams).unwrap_or_else(|_| "[]".into()));
+            } else if cams.is_empty() {
+                println!("No V4L2 capture cameras found under /dev/video*");
+            } else {
+                for c in cams {
+                    println!(
+                        "{:<14} {:<24} driver={:<12} formats={}",
+                        c.path,
+                        c.card,
+                        c.driver,
+                        c.formats.join(",")
+                    );
+                }
+            }
+            Ok(())
+        }
+        HandsCmd::Test => {
+            let stream = connect_daemon(sock_path).await?;
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            w.write_all(
+                b"{\"cmd\":\"subscribe\",\"rate_hz\":30,\"events_only\":false,\"topics\":[\"hands\",\"gestures\"]}\n",
+            )
+            .await
+            .map_err(|e| format!("Write error: {e}"))?;
+            println!("Watching Holos hand stream (Ctrl+C to exit)...");
+            let mut line = String::new();
+            let mut stdout = std::io::stdout();
+            loop {
+                line.clear();
+                let n = tokio::select! {
+                    _ = tokio::signal::ctrl_c() => break,
+                    res = reader.read_line(&mut line) => res.map_err(|e| format!("Read error: {e}"))?,
+                };
+                if n == 0 {
+                    break;
+                }
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
-                    if v["type"].as_str() == Some("ack") && v["cmd"].as_str() == Some(cmd) {
-                        return v["ok"].as_bool() == Some(true);
+                    match v["type"].as_str() {
+                        Some("event") if v["event"].as_str() == Some("gesture_triggered") => {
+                            println!(
+                                "\n[gesture] {}",
+                                v["detail"].as_str().unwrap_or("-")
+                            );
+                        }
+                        Some("state") => {
+                            let h = &v["hands"];
+                            let count = h["hands"].as_array().map(|a| a.len()).unwrap_or(0);
+                            let g = h["gesture"]["kind"].as_str().unwrap_or("none");
+                            let fps = h["fps"].as_f64().unwrap_or(0.0);
+                            let pinch = h["hands"]
+                                .get(0)
+                                .and_then(|x| x["pinch_ratio"].as_f64())
+                                .unwrap_or(0.0);
+                            print!(
+                                "\rhands={count} | mode={:<11} | gesture={:<16} | pinch={pinch:.2} | {fps:4.1} fps   ",
+                                h["mode"].as_str().unwrap_or("?"),
+                                g,
+                            );
+                            let _ = stdout.flush();
+                        }
+                        _ => {}
                     }
                 }
             }
-            _ => break,
+            println!();
+            Ok(())
         }
     }
-    false
+}
+
+fn cmd_drivers(action: Option<DriversCmd>, imu_port: u16) -> Result<(), String> {
+    match action.unwrap_or(DriversCmd::Detect { json: false }) {
+        DriversCmd::List { json } => {
+            let cat = supported_catalog();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&cat).unwrap_or_else(|_| "[]".into())
+                );
+            } else {
+                println!(
+                    "{:<8} {:<30} {:<11} {:<8} {:<6} Capabilities",
+                    "Brand", "Model", "USB ID", "Link", "IMU"
+                );
+                for m in cat {
+                    let mut caps = Vec::new();
+                    if m.capabilities.has_brightness {
+                        caps.push("brightness");
+                    }
+                    if m.capabilities.has_dimmer {
+                        caps.push("dimmer");
+                    }
+                    if m.capabilities.has_ultrawide {
+                        caps.push("ultrawide");
+                    }
+                    if m.capabilities.has_screen_size {
+                        caps.push("size/dist");
+                    }
+                    if m.capabilities.has_mode_3d {
+                        caps.push("3D-SBS");
+                    }
+                    if m.capabilities.has_proximity_sensor {
+                        caps.push("prox");
+                    }
+                    println!(
+                        "{:<8} {:<30} {:04x}:{:04x}   {:<8} {:>4}Hz {}",
+                        m.brand.display_name(),
+                        m.model,
+                        m.vendor_id,
+                        m.product_id,
+                        m.transport.as_str(),
+                        m.imu_hz,
+                        caps.join(", ")
+                    );
+                }
+            }
+            Ok(())
+        }
+        DriversCmd::Detect { json } => {
+            let found = discover_all(imu_port);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&found).unwrap_or_else(|_| "[]".into())
+                );
+            } else if found.is_empty() {
+                println!("No supported AR glasses currently connected.");
+                println!("Run `holos drivers list` to see all supported brands (XREAL, VITURE, Rokid, RayNeo).");
+            } else {
+                for d in found {
+                    println!(
+                        "{} {} ({}:{}) via {} [{}] -> {}",
+                        d.brand.display_name(),
+                        d.model,
+                        d.vendor_id,
+                        d.product_id,
+                        d.driver_name,
+                        d.transport.as_str(),
+                        d.peer
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_view(args: &[String]) -> Result<(), String> {
+    let status = tokio::process::Command::new("holofact-view")
+        .args(args)
+        .status()
+        .await
+        .map_err(|e| format!("Failed to launch holofact-view: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("holofact-view exited with {status}"))
+    }
 }
 
 async fn cmd_config(
@@ -444,7 +857,6 @@ async fn cmd_config(
         Some(ConfigCmd::Set { key, value }) => {
             cfg.set_key(&key, &value)?;
             cfg.save(cfg_path)?;
-            // The config no longer matches the applied profile, so stop marking it active.
             let store_path = ProfileStore::default_path();
             if let Ok(mut store) = ProfileStore::load(&store_path) {
                 if store.active.take().is_some() {
@@ -473,23 +885,24 @@ fn brightness_to_pct(level: u8, max_level: u8) -> u8 {
 
 async fn show_brightness_osd(level: u8, max_level: u8) {
     let pct = brightness_to_pct(level, max_level);
-    spawn_detached("omarchy", &["osd", "-i", "brightness", "-p", &pct.to_string()]);
+    spawn_detached(
+        "omarchy",
+        &["osd", "-i", "brightness", "-p", &pct.to_string()],
+    );
 }
 
 async fn show_dimmer_osd(mode: DimmerMode) {
     let (label, pct) = match mode {
-        DimmerMode::Clear => ("XREAL Dimmer: Clear", "33"),
-        DimmerMode::Shade => ("XREAL Dimmer: Shade", "67"),
-        DimmerMode::Theater => ("XREAL Dimmer: Theater", "100"),
+        DimmerMode::Clear => ("Holos Dimmer: Clear", "33"),
+        DimmerMode::Shade => ("Holos Dimmer: Shade", "67"),
+        DimmerMode::Theater => ("Holos Dimmer: Theater", "100"),
     };
     spawn_detached("omarchy", &["osd", "-i", "brightness", "-m", label, "-p", pct]);
 }
 
-/// Default hotkey step for the spatial screen size (percent) and distance (decimetres).
 const SIZE_STEP_PCT: i32 = 5;
 const DISTANCE_STEP_DM: i32 = 5;
 
-/// Size / distance OSD, with a bar for where the value sits between its limits when known.
 fn show_screen_osd(label: &str, step: Option<ScreenStepResult>) {
     let mut args = vec!["osd", "-i", "display", "-m", label];
     let pct = step.map(|r| {
@@ -503,7 +916,6 @@ fn show_screen_osd(label: &str, step: Option<ScreenStepResult>) {
     spawn_detached("omarchy", &args);
 }
 
-/// Start a helper without waiting for it, so OSD rendering never blocks the next key repeat.
 fn spawn_detached(prog: &str, args: &[&str]) {
     let _ = std::process::Command::new(prog)
         .args(args)
@@ -526,15 +938,10 @@ impl Drop for CtrlLock {
     }
 }
 
-/// Serialize concurrent hardware step commands (e.g. holding down a keyboard brightness key)
-/// so rapid key repeats step cleanly without racing on read-modify-write.
 fn acquire_ctrl_lock() -> CtrlLock {
     open_ctrl_lock(libc::LOCK_EX).unwrap_or(CtrlLock(None))
 }
 
-/// For key-repeat steps: wait briefly for the lock, otherwise drop this repeat. A held key then
-/// coalesces into the steps the glasses can actually keep up with instead of a backlog that
-/// keeps stepping after the key is released.
 fn try_ctrl_lock(wait: std::time::Duration) -> Option<CtrlLock> {
     let deadline = std::time::Instant::now() + wait;
     loop {
@@ -555,7 +962,7 @@ fn open_ctrl_lock(op: libc::c_int) -> Option<CtrlLock> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let path = dir.join("xreal-sense-ctrl.lock");
+    let path = dir.join("holos-ctrl.lock");
     if let Ok(file) = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -568,7 +975,6 @@ fn open_ctrl_lock(op: libc::c_int) -> Option<CtrlLock> {
         }
         return Some(CtrlLock(Some(file)));
     }
-    // Can't open the lock file at all: run unserialized rather than refuse to work.
     Some(CtrlLock(None))
 }
 
@@ -588,10 +994,7 @@ async fn cmd_glasses(
     match action {
         GlassesCmd::Status { human, pretty } => {
             let _lock = acquire_ctrl_lock();
-            let state = match GlassesControlClient::connect_discovered().await {
-                Ok(mut client) => client.query_state().await,
-                Err(_) => GlassesState::default(),
-            };
+            let state = query_any_glasses_state().await;
             if human {
                 print_human_glasses(&state);
             } else if pretty {
@@ -630,7 +1033,9 @@ async fn cmd_glasses(
                 }
                 "dimmer" | "dimming" | "ec" => {
                     let m = DimmerMode::parse_str(&value).ok_or_else(|| {
-                        format!("invalid dimmer '{value}' (expected clear, shade, theater, or 0..2)")
+                        format!(
+                            "invalid dimmer '{value}' (expected clear, shade, theater, or 0..2)"
+                        )
                     })?;
                     GlassesCommand::Dimmer(m)
                 }
@@ -668,19 +1073,17 @@ async fn cmd_glasses(
                 }
             };
 
-            // Mode switches, size and distance wait out the glasses' "busy" window after an
-            // ultrawide / 3D switch instead of failing.
-            execute_when_ready(cmd).await?;
+            execute_any_glasses_command(cmd).await?;
             drop(_lock);
             if osd {
                 match cmd {
                     GlassesCommand::Brightness(v) => show_brightness_osd(v, 9).await,
                     GlassesCommand::Dimmer(m) => show_dimmer_osd(m).await,
                     GlassesCommand::ScreenSize(pct) => {
-                        show_screen_osd(&format!("XREAL size: {pct}%"), None);
+                        show_screen_osd(&format!("Holos size: {pct}%"), None);
                     }
                     GlassesCommand::ScreenDistance(dm) => {
-                        show_screen_osd(&format!("XREAL distance: {:.1} m", dm_to_m(dm)), None);
+                        show_screen_osd(&format!("Holos distance: {:.1} m", dm_to_m(dm)), None);
                     }
                     _ => {}
                 }
@@ -705,7 +1108,6 @@ async fn cmd_glasses(
                 );
             }
             let Some(_lock) = try_ctrl_lock(std::time::Duration::from_millis(120)) else {
-                // Another step is still talking to the glasses: skip this key repeat.
                 println!("{}", serde_json::json!({ "ok": true, "skipped": "busy" }));
                 return Ok(());
             };
@@ -729,7 +1131,9 @@ async fn cmd_glasses(
                         }
                         other => {
                             let delta = other.parse::<i8>().map_err(|_| {
-                                format!("invalid step direction '{direction}' (use up, down, min, max, +1, -1)")
+                                format!(
+                                    "invalid step direction '{direction}' (use up, down, min, max, +1, -1)"
+                                )
                             })?;
                             client.step_brightness(delta).await?
                         }
@@ -750,13 +1154,17 @@ async fn cmd_glasses(
                 "dimmer" | "dimming" | "ec" => {
                     let mode = match dir.as_str() {
                         "up" | "+1" | "+" | "darker" => client.step_dimmer(1).await?,
-                        "down" | "-1" | "-" | "lighter" | "clearer" => client.step_dimmer(-1).await?,
+                        "down" | "-1" | "-" | "lighter" | "clearer" => {
+                            client.step_dimmer(-1).await?
+                        }
                         "min" | "clear" => {
                             client.execute(GlassesCommand::Dimmer(DimmerMode::Clear)).await?;
                             DimmerMode::Clear
                         }
                         "max" | "theater" => {
-                            client.execute(GlassesCommand::Dimmer(DimmerMode::Theater)).await?;
+                            client
+                                .execute(GlassesCommand::Dimmer(DimmerMode::Theater))
+                                .await?;
                             DimmerMode::Theater
                         }
                         _ => {
@@ -781,7 +1189,7 @@ async fn cmd_glasses(
                     let r = client.step_screen_size(step).await?;
                     if osd {
                         let inches = r.diagonal_in.map(|i| format!(" · {i}\"")).unwrap_or_default();
-                        show_screen_osd(&format!("XREAL size: {}%{inches}", r.value), Some(r));
+                        show_screen_osd(&format!("Holos size: {}%{inches}", r.value), Some(r));
                     }
                     let out = serde_json::json!({
                         "ok": true,
@@ -799,7 +1207,7 @@ async fn cmd_glasses(
                     let r = client.step_screen_distance(step).await?;
                     let meters = dm_to_m(r.value);
                     if osd {
-                        show_screen_osd(&format!("XREAL distance: {meters:.1} m"), Some(r));
+                        show_screen_osd(&format!("Holos distance: {meters:.1} m"), Some(r));
                     }
                     let out = serde_json::json!({
                         "ok": true,
@@ -824,9 +1232,7 @@ async fn cmd_glasses(
                 );
             }
             let lock = acquire_ctrl_lock();
-            let mut client = GlassesControlClient::connect_discovered().await?;
-            client.execute(GlassesCommand::Recenter).await?;
-            drop(client);
+            let _ = execute_when_ready(GlassesCommand::Recenter).await;
             drop(lock);
             let daemon_ok = try_notify_daemon(sock_path, "recenter").await;
             let out = serde_json::json!({
@@ -858,7 +1264,7 @@ async fn cmd_profile(
                 );
             } else if store.profiles.is_empty() {
                 println!("No profiles saved yet. Save your live settings with:");
-                println!("  xreal-sense profile save \"Current\"");
+                println!("  holos profile save \"Current\"");
             } else {
                 for (id, p) in &store.profiles {
                     let marker = if store.active.as_deref() == Some(id.as_str()) {
@@ -900,6 +1306,12 @@ async fn cmd_profile(
                             p.parallax_style.as_deref().unwrap_or("wallpaper")
                         ));
                     }
+                    if p.hands_enabled == Some(true) {
+                        chips.push(format!(
+                            "hands {}",
+                            p.hands_mode.unwrap_or(HandsMode::Desktop).as_str()
+                        ));
+                    }
                     println!(
                         "{marker} {id:16} {:18} [{}]{}",
                         p.name,
@@ -925,19 +1337,16 @@ async fn cmd_profile(
             if slug.is_empty() {
                 return Err("profile name must contain at least one letter or digit".into());
             }
-            let live_glasses = match GlassesControlClient::connect_discovered().await {
-                Ok(mut client) => Some(client.query_state().await),
-                Err(_) => None,
-            };
-            let profile =
-                capture_live_profile(name, description, cfg, live_glasses.as_ref()).await;
+            let live_glasses = query_any_glasses_state().await;
+            let live_opt = live_glasses.connected.then_some(&live_glasses);
+            let profile = capture_live_profile(name, description, cfg, live_opt).await;
             store.profiles.insert(slug.clone(), profile.clone());
             store.active = Some(slug.clone());
             store.save(&store_path)?;
             let out = serde_json::json!({
                 "ok": true,
                 "id": slug,
-                "captured_glasses": live_glasses.is_some(),
+                "captured_glasses": live_opt.is_some(),
                 "profile": profile,
             });
             println!("{out}");
@@ -951,9 +1360,7 @@ async fn cmd_profile(
                 store
                     .profiles
                     .iter()
-                    .find(|(k, p)| {
-                        **k == target_slug || p.name.eq_ignore_ascii_case(id.trim())
-                    })
+                    .find(|(k, p)| **k == target_slug || p.name.eq_ignore_ascii_case(id.trim()))
                     .map(|(k, _)| k.clone())
                     .ok_or_else(|| format!("profile '{id}' not found"))?
             };
@@ -997,12 +1404,12 @@ async fn cmd_profile(
 
 fn print_human_glasses(st: &GlassesState) {
     if !st.connected {
-        println!("XREAL Glasses: disconnected");
+        println!("Holos Glasses: disconnected");
         return;
     }
     println!(
         "Device       : {} (HW {}, ID {})",
-        st.product_name.as_deref().unwrap_or("XREAL"),
+        st.product_name.as_deref().unwrap_or("AR Glasses"),
         st.hw_version.as_deref().unwrap_or("?"),
         st.serial_id.as_deref().unwrap_or("?"),
     );
@@ -1014,31 +1421,59 @@ fn print_human_glasses(st: &GlassesState) {
     );
     println!(
         "Optics       : brightness={}/{} | dimmer={} (raw {}) | color_temp={}/{}",
-        st.brightness.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-        st.brightness_levels.map(|v| (v.saturating_sub(1)).to_string()).unwrap_or_else(|| "9".into()),
+        st.brightness
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "?".into()),
+        st.brightness_levels
+            .map(|v| (v.saturating_sub(1)).to_string())
+            .unwrap_or_else(|| "9".into()),
         st.dimmer.map(|d| d.as_str()).unwrap_or("?"),
-        st.dimmer_raw.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-        st.color_temp.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-        st.color_temp_levels.map(|v| (v.saturating_sub(1)).to_string()).unwrap_or_else(|| "8".into()),
+        st.dimmer_raw
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "?".into()),
+        st.color_temp
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "?".into()),
+        st.color_temp_levels
+            .map(|v| (v.saturating_sub(1)).to_string())
+            .unwrap_or_else(|| "8".into()),
     );
     println!(
         "Spatial      : ultrawide={} | stabilizer={} | mode={}",
-        st.ultrawide.map(|b| if b { "on" } else { "off" }).unwrap_or("?"),
-        st.stabilizer.map(|b| if b { "on" } else { "off" }).unwrap_or("?"),
-        st.mode_3d.map(|b| if b { "3D SBS" } else { "2D" }).unwrap_or("?"),
+        st.ultrawide
+            .map(|b| if b { "on" } else { "off" })
+            .unwrap_or("?"),
+        st.stabilizer
+            .map(|b| if b { "on" } else { "off" })
+            .unwrap_or("?"),
+        st.mode_3d
+            .map(|b| if b { "3D SBS" } else { "2D" })
+            .unwrap_or("?"),
     );
+    if st.screen_size_pct.is_some() || st.screen_distance_m.is_some() {
+        println!(
+            "Screen       : size={}{} | distance={}",
+            st.screen_size_pct
+                .map(|v| format!("{v}%"))
+                .unwrap_or_else(|| "?".into()),
+            st.screen_diagonal_in
+                .map(|v| format!(" ({v}\")"))
+                .unwrap_or_default(),
+            st.screen_distance_m
+                .map(|v| format!("{v:.1} m"))
+                .unwrap_or_else(|| "?".into()),
+        );
+    }
     println!(
-        "Screen       : size={}{} | distance={}",
-        st.screen_size_pct.map(|v| format!("{v}%")).unwrap_or_else(|| "?".into()),
-        st.screen_diagonal_in.map(|v| format!(" ({v}\")")).unwrap_or_default(),
-        st.screen_distance_m.map(|v| format!("{v:.1} m")).unwrap_or_else(|| "?".into()),
-    );
-    println!(
-        "Power/Audio  : auto_shutdown={} | proximity_sleep={} | audio={} ({}%) | X1={:.1}°C",
+        "Power/Audio  : auto_shutdown={} | proximity_sleep={} | audio={} ({}%) | die={:.1}°C",
         st.auto_shutdown.map(|a| a.as_str()).unwrap_or("?"),
-        st.proximity_sleep.map(|b| if b { "on" } else { "off" }).unwrap_or("?"),
+        st.proximity_sleep
+            .map(|b| if b { "on" } else { "off" })
+            .unwrap_or("?"),
         st.audio_protocol.as_deref().unwrap_or("?"),
-        st.amp_volume_pct.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+        st.amp_volume_pct
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "?".into()),
         st.chip_temp_c.unwrap_or(0.0),
     );
 }
@@ -1046,71 +1481,95 @@ fn print_human_glasses(st: &GlassesState) {
 fn print_human_status(v: &serde_json::Value) {
     let connected = v["connected"].as_bool().unwrap_or(false);
     if !connected {
-        println!("XREAL Sense: disconnected");
-        return;
-    }
-    let dev = &v["device"];
-    println!(
-        "Device : {} ({}:{}) on {} ({}) -> {} ({:.1} Hz)",
-        dev["product"].as_str().unwrap_or("XREAL"),
-        dev["vendor_id"].as_str().unwrap_or("?"),
-        dev["product_id"].as_str().unwrap_or("?"),
-        dev["interface"].as_str().unwrap_or("?"),
-        dev["driver"].as_str().unwrap_or("?"),
-        dev["peer"].as_str().unwrap_or("?"),
-        dev["imu_hz"].as_f64().unwrap_or(0.0),
-    );
-    let worn = &v["worn"];
-    println!(
-        "Worn   : {} (source={}, confidence={:.0}%)",
-        worn["state"].as_str().unwrap_or("unknown"),
-        worn["source"].as_str().unwrap_or("none"),
-        worn["confidence"].as_f64().unwrap_or(0.0) * 100.0,
-    );
-    if let Some(m) = worn["motion"].as_object() {
+        println!("Glasses : disconnected");
+    } else {
+        let dev = &v["device"];
         println!(
-            "Motion : gyro_rms={:.4} rad/s  accel_std={:.4} m/s²  excursion={:.2}°/s  still={:.1}s",
-            m.get("gyro_rms").and_then(|x| x.as_f64()).unwrap_or(0.0),
-            m.get("accel_std").and_then(|x| x.as_f64()).unwrap_or(0.0),
-            m.get("angle_excursion_deg")
-                .and_then(|x| x.as_f64())
-                .unwrap_or(0.0),
-            m.get("still_secs").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            "Glasses : {} [{}] ({}:{}) on {} ({}) -> {} ({:.1} Hz)",
+            dev["product"].as_str().unwrap_or("AR Glasses"),
+            dev["brand"].as_str().unwrap_or("?"),
+            dev["vendor_id"].as_str().unwrap_or("?"),
+            dev["product_id"].as_str().unwrap_or("?"),
+            dev["interface"].as_str().unwrap_or("?"),
+            dev["driver"].as_str().unwrap_or("?"),
+            dev["peer"].as_str().unwrap_or("?"),
+            dev["imu_hz"].as_f64().unwrap_or(0.0),
         );
-    }
-    if let Some(p) = v["pose"].as_object() {
-        let e = &p["euler_deg"];
-        let r = &p["relative_deg"];
+        let worn = &v["worn"];
         println!(
-            "Pose   : yaw={:+6.1}° pitch={:+6.1}° roll={:+6.1}°  (rel: {:+6.1}°, {:+6.1}°, {:+6.1}°)  temp={:.1}°C  cal={}",
-            e["yaw"].as_f64().unwrap_or(0.0),
-            e["pitch"].as_f64().unwrap_or(0.0),
-            e["roll"].as_f64().unwrap_or(0.0),
-            r["yaw"].as_f64().unwrap_or(0.0),
-            r["pitch"].as_f64().unwrap_or(0.0),
-            r["roll"].as_f64().unwrap_or(0.0),
-            p.get("temperature_c").and_then(|x| x.as_f64()).unwrap_or(0.0),
-            p.get("calibrated").and_then(|x| x.as_bool()).unwrap_or(false),
+            "Worn    : {} (source={}, confidence={:.0}%)",
+            worn["state"].as_str().unwrap_or("unknown"),
+            worn["source"].as_str().unwrap_or("none"),
+            worn["confidence"].as_f64().unwrap_or(0.0) * 100.0,
+        );
+        if let Some(m) = worn["motion"].as_object() {
+            println!(
+                "Motion  : gyro_rms={:.4} rad/s  accel_std={:.4} m/s²  excursion={:.2}°/s  still={:.1}s",
+                m.get("gyro_rms").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                m.get("accel_std").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                m.get("angle_excursion_deg")
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(0.0),
+                m.get("still_secs").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            );
+        }
+        if let Some(p) = v["pose"].as_object() {
+            let e = &p["euler_deg"];
+            let r = &p["relative_deg"];
+            println!(
+                "Pose    : yaw={:+6.1}° pitch={:+6.1}° roll={:+6.1}°  (rel: {:+6.1}°, {:+6.1}°, {:+6.1}°)  temp={:.1}°C  cal={}",
+                e["yaw"].as_f64().unwrap_or(0.0),
+                e["pitch"].as_f64().unwrap_or(0.0),
+                e["roll"].as_f64().unwrap_or(0.0),
+                r["yaw"].as_f64().unwrap_or(0.0),
+                r["pitch"].as_f64().unwrap_or(0.0),
+                r["roll"].as_f64().unwrap_or(0.0),
+                p.get("temperature_c").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                p.get("calibrated").and_then(|x| x.as_bool()).unwrap_or(false),
+            );
+        }
+    }
+    if let Some(h) = v.get("hands") {
+        let on = h["enabled"].as_bool().unwrap_or(false);
+        let mode = h["mode"].as_str().unwrap_or("desktop");
+        let fps = h["fps"].as_f64().unwrap_or(0.0);
+        let count = h["hands"].as_array().map(|a| a.len()).unwrap_or(0);
+        let g = h["gesture"]["kind"].as_str().unwrap_or("none");
+        println!(
+            "Hands   : {} (mode={}, tracked={}, gesture={}, {:.1} fps)",
+            if on { "ON" } else { "OFF" },
+            mode,
+            count,
+            g,
+            fps,
         );
     }
 }
 
 fn print_human_inline(v: &serde_json::Value) {
+    let h = &v["hands"];
+    let h_str = if h["enabled"].as_bool().unwrap_or(false) {
+        format!(
+            "hands:{}({})",
+            h["hands"].as_array().map(|a| a.len()).unwrap_or(0),
+            h["gesture"]["kind"].as_str().unwrap_or("none")
+        )
+    } else {
+        "hands:off".into()
+    };
     if !v["connected"].as_bool().unwrap_or(false) {
-        print!("\rdisconnected                                                                    ");
+        print!("\rglasses:off | {h_str}                                                     ");
         return;
     }
     let worn = v["worn"]["state"].as_str().unwrap_or("?");
     let e = &v["pose"]["euler_deg"];
     let hz = v["device"]["imu_hz"].as_f64().unwrap_or(0.0);
-    let gyro_rms = v["worn"]["motion"]["gyro_rms"].as_f64().unwrap_or(0.0);
     print!(
-        "\r{:8} | yaw {:+6.1}° pitch {:+6.1}° roll {:+6.1}° | rms {:.4} | {:6.1} Hz   ",
+        "\r{:8} | yaw {:+6.1}° pitch {:+6.1}° roll {:+6.1}° | {:5.0}Hz | {h_str}   ",
         worn,
         e["yaw"].as_f64().unwrap_or(0.0),
         e["pitch"].as_f64().unwrap_or(0.0),
         e["roll"].as_f64().unwrap_or(0.0),
-        gyro_rms,
         hz,
     );
 }

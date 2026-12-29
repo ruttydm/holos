@@ -15,6 +15,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { sendHandsCommand } from "./ws-bridge.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -224,9 +225,28 @@ export async function defaultRunCmd(cmd, args, timeoutMs = 8000) {
   }
 }
 
+export function resolveHolosCommands(searchPath = process.env.PATH || "") {
+  const available = (name) => searchPath.split(path.delimiter).some((dir) => {
+    const file = path.join(dir, name);
+    try {
+      fs.accessSync(file, fs.constants.X_OK);
+      return fs.statSync(file).isFile();
+    } catch {
+      return false;
+    }
+  });
+  return {
+    holosCmd: available("holos") ? "holos" : "xreal-sense",
+    displayCmd: available("holos-display") ? "holos-display" : "xreal",
+  };
+}
+
 export class DisplayLifecycle {
   constructor(options = {}) {
     this.runCmd = options.runCmd || defaultRunCmd;
+    const commands = resolveHolosCommands(options.searchPath);
+    this.holosCmd = commands.holosCmd;
+    this.displayCmd = commands.displayCmd;
     this.sleep = options.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.stateFile = options.stateFile || defaultStateFilePath();
     this.lockFile = options.lockFile || defaultLockFilePath();
@@ -363,7 +383,7 @@ ${ruleLine}`.trim();
   }
 
   async ensureLaptopSafetyOn() {
-    await this.runCmd("xreal", ["laptop", "on"], 4000);
+    await this.runCmd(this.displayCmd, ["laptop", "on"], 4000);
     for (let i = 0; i < 15; i++) {
       const ms = await this.getMonitors();
       if (ms.some((m) => m.name === "eDP-1" && !m.disabled && Number(m.width) > 0)) {
@@ -395,7 +415,7 @@ ${ruleLine}`.trim();
   }
 
   async getGlassesStatus() {
-    const res = await this.runCmd("xreal-sense", ["glasses", "status"], 4000);
+    const res = await this.runCmd(this.holosCmd, ["glasses", "status"], 4000);
     if (!res.ok) return null;
     try {
       return JSON.parse(res.stdout);
@@ -442,6 +462,13 @@ ${ruleLine}`.trim();
     fs.renameSync(tmp, this.stateFile);
   }
 
+  saveHandsOverride(settings) {
+    // Mono preview has no display session or persistent lock.
+    if (!this.state || this.restored) return;
+    this.state.restoreHands = settings;
+    this.writeState(this.state);
+  }
+
   clearStateFile() {
     try {
       fs.unlinkSync(this.stateFile);
@@ -461,6 +488,12 @@ ${ruleLine}`.trim();
       throw new Error(`Active holofact-view session still running (PID ${saved.pid})`);
     }
     this.log("Found stale holofact-view state from interrupted session; recovering display...");
+    if (saved?.restoreHands) {
+      // Recovery can only disable the webcam or restore its mode.
+      const { enabled, mode } = saved.restoreHands;
+      const ok = await sendHandsCommand({ enabled: enabled === false ? false : undefined, mode });
+      if (!ok) this.log("Could not restore hand tracking. Check that Holos is running.");
+    }
     this.state = saved;
     this.restored = false;
     await this.restore();
@@ -489,7 +522,12 @@ ${ruleLine}`.trim();
     }
 
     this.acquireLock();
-    await this.recoverStaleIfNeeded();
+    if (await this.recoverStaleIfNeeded()) {
+      // Recovery completed a full restore, including releasing the viewer lock.
+      this.state = null;
+      this.restored = false;
+      this.acquireLock();
+    }
 
     const monitors = await this.getMonitors();
     const dp = findXrealMonitor(monitors);
@@ -629,7 +667,7 @@ ${ruleLine}`.trim();
         this.writeState(st);
       }
       if (dimmerChanged) {
-        await this.runCmd("xreal-sense", ["glasses", "set", "dimmer", dimmer]);
+        await this.runCmd(this.holosCmd, ["glasses", "set", "dimmer", dimmer]);
       }
       await this.hyprEval(
         `hl.monitor({ output = "${dpName}", mode = "3840x1080@60", position = "auto-right", scale = 1 })`
@@ -667,7 +705,7 @@ ${ruleLine}`.trim();
       }
 
       if (dimmerChanged) {
-        await this.runCmd("xreal-sense", ["glasses", "set", "dimmer", dimmer]);
+        await this.runCmd(this.holosCmd, ["glasses", "set", "dimmer", dimmer]);
       }
 
       // Install 0ms monitor.added snap hook BEFORE mode-3d on so Hyprland moves the
@@ -685,7 +723,7 @@ ${ruleLine}`.trim();
       }
 
       this.log("Switching XREAL 1S to Full-SBS 3D (3840x1080@60Hz)...");
-      const m3d = await this.runCmd("xreal-sense", ["glasses", "set", "mode-3d", "on"], 6000);
+      const m3d = await this.runCmd(this.holosCmd, ["glasses", "set", "mode-3d", "on"], 6000);
       if (!m3d.ok) {
         await this.restore();
         throw new Error(`Failed to enable mode-3d: ${m3d.stderr.trim() || "unknown error"}`);
@@ -739,7 +777,7 @@ ${ruleLine}`.trim();
         await this.sleep(60);
         if (addr) await this._refocusFullscreen(addr);
       } else if (st?.laptopWasOff) {
-        await this.runCmd("xreal", ["laptop", "off"], 4000);
+        await this.runCmd(this.displayCmd, ["laptop", "off"], 4000);
       }
 
       if (parallaxPid && isPidAlive(parallaxPid)) {
@@ -854,7 +892,7 @@ hl.dispatch(hl.dsp.focus({ window = "${target}" }))`.trim());
     // 2. Gate 3 software un-mirror restore (instant, zero DP drop!)
     if (st.hyprSbsActive && st.unmirroredDp) {
       if (st.dimmerChanged && st.savedDimmer) {
-        await this.runCmd("xreal-sense", ["glasses", "set", "dimmer", st.savedDimmer], 4000);
+        await this.runCmd(this.holosCmd, ["glasses", "set", "dimmer", st.savedDimmer], 4000);
       }
       this.log("Re-attaching DP-1 mirror to XREAL-EYE (instant Gate 3 restore)...");
       await this.hyprEval(
@@ -886,13 +924,13 @@ hl.dispatch(hl.dsp.focus({ window = "${target}" }))`.trim());
       // keep a few outer attempts for TCP hiccups while the USB network re-enumerates.
       let mode3dOff = false;
       for (let attempt = 1; attempt <= 4; attempt++) {
-        const r = await this.runCmd("xreal-sense", ["glasses", "set", "mode-3d", "off"], 15000);
+        const r = await this.runCmd(this.holosCmd, ["glasses", "set", "mode-3d", "off"], 15000);
         if (r.ok) { mode3dOff = true; break; }
         this.log(`mode-3d off attempt ${attempt} failed: ${(r.stderr || "").trim().split("\n")[0]}`);
         await this.sleep(1000);
       }
       if (!mode3dOff) {
-        this.log("ERROR: glasses did not accept mode-3d off; run `xreal-sense glasses set mode-3d off`.");
+        this.log(`ERROR: glasses did not accept mode-3d off. Run ${this.holosCmd} glasses set mode-3d off.`);
       }
 
       // Wait briefly for DP-1 to drop (or max 400ms), then kill Chrome while glasses are dark
@@ -919,7 +957,7 @@ hl.dispatch(hl.dsp.focus({ window = "${target}" }))`.trim());
       }
 
       if (st.dimmerChanged && st.savedDimmer) {
-        await this.runCmd("xreal-sense", ["glasses", "set", "dimmer", st.savedDimmer], 4000);
+        await this.runCmd(this.holosCmd, ["glasses", "set", "dimmer", st.savedDimmer], 4000);
       }
 
       // Some hosts (ThinkPad / Intel) keep the DP link up after `mode-3d off`, so Hyprland holds the
@@ -927,7 +965,7 @@ hl.dispatch(hl.dsp.focus({ window = "${target}" }))`.trim());
       // there and report 2D, drop the forced SBS mode ourselves instead of treating it as an unplug.
       if (!returned2d) {
         const cur = findXrealMonitor(await this.getMonitors());
-        const gs = await this.runCmd("xreal-sense", ["glasses", "status"], 4000);
+        const gs = await this.runCmd(this.holosCmd, ["glasses", "status"], 4000);
         let hw2d = false;
         try { hw2d = gs.ok && JSON.parse(gs.stdout).mode_3d === false; } catch {}
         if (cur && Number(cur.width) > 0 && hw2d) {
@@ -944,9 +982,9 @@ hl.dispatch(hl.dsp.focus({ window = "${target}" }))`.trim());
         );
         await this.removeHoldOutput();
         await this.sleep(60);
-        // Clear stateFile before `xreal reapply --force` so xreal sees session ended
+        // Clear stateFile before reapplying the desktop so the display helper sees the session ended
         this.clearStateFile();
-        await this.runCmd("xreal", ["reapply", "--force"], 4000);
+        await this.runCmd(this.displayCmd, ["reapply", "--force"], 4000);
         if (st.savedWorkspaceId) {
           await this.hyprEval(
             `hl.dispatch(hl.dsp.focus({ workspace = "${st.savedWorkspaceId}" }))`
@@ -956,7 +994,7 @@ hl.dispatch(hl.dsp.focus({ window = "${target}" }))`.trim());
         if (!holdOk && st.laptopWasOff) {
           const check = findXrealMonitor(await this.getMonitors());
           if (check && Number(check.width) > 0) {
-            await this.runCmd("xreal", ["laptop", "off"], 4000);
+            await this.runCmd(this.displayCmd, ["laptop", "off"], 4000);
           }
         }
       } else {
@@ -975,7 +1013,7 @@ hl.dispatch(hl.dsp.focus({ window = "${target}" }))`.trim());
     } else {
       if (killBrowser) await killBrowser();
       if (st.dimmerChanged && st.savedDimmer) {
-        await this.runCmd("xreal-sense", ["glasses", "set", "dimmer", st.savedDimmer], 4000);
+        await this.runCmd(this.holosCmd, ["glasses", "set", "dimmer", st.savedDimmer], 4000);
       }
       await this.removeHoldOutput();
     }

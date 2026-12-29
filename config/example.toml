@@ -1,8 +1,9 @@
-# xreal-sense configuration (~/.config/xreal-sense/config.toml)
+# Holos configuration (~/.config/holos/config.toml)
+# Unified multi-brand AR glasses + standalone/AR camera hand tracking + spatial layer.
 # Every field is optional; omitted keys fall back to these defaults.
 
 [daemon]
-# Default socket path is $XDG_RUNTIME_DIR/xreal-sense.sock
+# Default socket path is $XDG_RUNTIME_DIR/holos.sock (compat symlink: xreal-sense.sock)
 imu_port = 52998
 publish_hz = 30.0
 read_timeout_secs = 2.0
@@ -15,16 +16,10 @@ zupt_std_threshold = 0.012
 
 [worn]
 enabled = true
-# Continuous dead-stillness (seconds) before triggering take-off actions.
 off_delay_secs = 5.0
-# Faster take-off when set down upside-down and still.
 upside_down_off_delay_secs = 2.5
-# Sustained movement (seconds) before triggering put-on actions.
 on_delay_secs = 0.6
-# Settling window right after plug-in so plugging in on a desk never locks the screen.
 initial_decide_secs = 1.5
-# Motion thresholds (rad/s, m/s^2, deg/s), calibrated on live XREAL 1S:
-# armchair rest = 0.00035..0.00085 rad/s (50ms avg); calmly worn reclined = ~0.007..0.017 rad/s.
 still_gyro_rms = 0.0022
 move_gyro_rms = 0.030
 still_accel_std = 0.045
@@ -36,48 +31,69 @@ lock_screen = true
 pause_media = true
 laptop_screen_on = true
 lock_command = ["omarchy", "system", "lock"]
-laptop_on_command = ["xreal", "laptop", "on"]
+laptop_on_command = ["holos-display", "laptop", "on"]
 
 [actions.on_put_on]
 laptop_screen_off_if_auto = true
-laptop_off_command = ["xreal", "laptop", "off"]
+laptop_off_command = ["holos-display", "laptop", "off"]
 
 [idle]
-# Prevent Omarchy's idle screensaver/lock while the glasses are actively worn.
-# Respects manual Stay Awake and always releases on take-off, unplug, or daemon exit.
 inhibit_while_worn = true
 
 [audio]
-# Route audio to XREAL Bose speakers on put-on and back to laptop speakers on take-off/unplug.
-# Never overrides Bluetooth, AirPlay, wired headphones, or other external USB audio devices.
+# Route audio to AR glasses speakers on put-on and back to laptop speakers on take-off/unplug.
+# Pipe-separated patterns match all supported AR glasses brands automatically.
 follow_me = true
 switch_mic = false
-xreal_sink_match = "XREAL"
+xreal_sink_match = "XREAL|VITURE|Rokid|RayNeo"
 laptop_sink = "audio_effect.j316-convolver"
 laptop_source = "omarchy_asahi_mic"
 
 [glasses_control]
-# Enable safe, allowlisted hardware settings over port 52999
-# (brightness, electrochromic dimming, color temp, screen size / distance, ultrawide, stabilizer, 3D, auto shutdown, recenter).
 enabled = true
 
 [parallax]
-# Head-tracked 3D parallax desktop layer (`xreal-parallax`) on the XREAL display only.
-# Automatically pauses/exits when glasses are unplugged or disabled (0% idle overhead).
+# Head-tracked 3D parallax desktop layer (`holos-parallax`) on the glasses display only.
 enabled = false
-# Visual style: "wallpaper", "wallpaper_grid", "void_stars", or "cyber_grid"
 style = "wallpaper"
-# Head-tracking mode: "spring" (drift-free elastic return) or "anchor" (direct relative yaw/pitch)
 tracking = "spring"
-# Parallax depth multiplier (0.2..2.0)
 strength = 1.0
-# Render head-parallaxed cast drop-shadows beneath Hyprland tiled/floating windows
 tile_shadows = true
-# Opt-in subtle Hyprland gaps/rounding/inactive-translucency boost while active (restored on disable/unplug)
 floating_glass = false
-# Invert parallax direction
 invert = false
-# Subtle continuous animation (forward horizon glide, cosmic star drift, ambient dust)
 animate = true
-# Animation speed multiplier (0.1..2.0; 0.5 = calm glide)
 animation_speed = 0.5
+
+[hands]
+# Standalone & AR camera hand-tracking engine (works bare-laptop with NO glasses attached).
+# Camera stays OFF by default for privacy & 0% idle CPU. Toggle anytime with `holos hands toggle`.
+enabled = false
+# "desktop" (Hyprland/media/volume shortcuts), "spatial" (3D Holofacts & parts CAD), or "passthrough"
+mode = "desktop"
+camera_device = "auto"
+target_fps = 25
+idle_fps = 5
+idle_sleep_secs = 30.0
+filter_min_cutoff = 1.2
+filter_beta = 0.04
+# Hysteresis pinch clutch (zero accidental triggers while typing on keyboard)
+pinch_engage_ratio = 0.45
+pinch_release_ratio = 0.75
+pinch_dwell_ms = 80
+swipe_threshold = 0.85
+cooldown_ms = 550
+dial_step_deg = 12.0
+palm_hold_ms = 600
+point_dwell_ms = 500
+# Hands resting in the bottom 12% of the frame (over the laptop keyboard) are ignored in Desktop mode.
+keyboard_guard_y = 0.88
+
+[hands.desktop_bindings]
+swipe_left = ["hyprctl", "dispatch", "workspace", "r-1"]
+swipe_right = ["hyprctl", "dispatch", "workspace", "r+1"]
+swipe_up = ["hyprctl", "dispatch", "togglespecialworkspace"]
+swipe_down = []
+open_palm_hold = ["playerctl", "play-pause"]
+point_dwell = []
+# "auto" (brightness if glasses connected, else PipeWire volume), "volume", "brightness", or "none"
+wrist_dial = "auto"

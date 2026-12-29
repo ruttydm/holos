@@ -1,4 +1,4 @@
-//! What the panel knows, as `xreal-sense`, `xreal` and the daemon's socket report it.
+//! What the panel knows, as `holos`, `holos-display` and the daemon's socket report it.
 //!
 //! Everything a source may leave out is an `Option`: the panel shows a gap for what it doesn't
 //! know instead of a made-up default.
@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::Value;
 
-/// `xreal-sense glasses status`: the settings held by the glasses themselves.
+/// `holos glasses status`: the settings held by the glasses themselves.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Glasses {
@@ -52,7 +52,7 @@ impl Glasses {
     }
 }
 
-/// `xreal status`: how Hyprland drives the glasses and the laptop's own screen.
+/// `holos-display status`: how Hyprland drives the glasses and the laptop's own screen.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Display {
@@ -68,7 +68,7 @@ pub struct Display {
     pub rates: Vec<u32>,
 }
 
-/// `on` or `off`, as `xreal status` writes its switches.
+/// `on` or `off`, as `holos-display status` writes its switches.
 pub fn is_on(value: &Option<String>) -> Option<bool> {
     value.as_deref().map(|v| v == "on")
 }
@@ -76,7 +76,7 @@ pub fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
 
-/// `xreal-sense config get --json`, read by the same dotted keys that `config set` takes.
+/// `holos config get --json`, read by the same dotted keys that `config set` takes.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Config(pub Value);
 
@@ -92,6 +92,10 @@ impl Config {
     }
     pub fn text(&self, key: &str) -> Option<&str> {
         self.at(key)?.as_str()
+    }
+    /// A command, as the words it is made of. Empty is nothing to run.
+    pub fn words(&self, key: &str) -> Option<Vec<&str>> {
+        self.at(key)?.as_array()?.iter().map(Value::as_str).collect()
     }
 
     /// Shows a change before the daemon has confirmed it. Keys it never reported stay unknown.
@@ -143,7 +147,7 @@ impl Sensitivity {
     }
 }
 
-/// `xreal-sense profile list --json`.
+/// `holos profile list --json`.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Profiles {
@@ -180,6 +184,8 @@ pub struct Profile {
     pub parallax_enabled: Option<bool>,
     pub parallax_style: Option<String>,
     pub omarchy_theme: Option<String>,
+    pub hands_enabled: Option<bool>,
+    pub hands_mode: Option<String>,
 }
 
 impl Profile {
@@ -212,6 +218,14 @@ impl Profile {
         if self.parallax_enabled == Some(true) {
             let style = self.parallax_style.as_deref().unwrap_or("wallpaper");
             out.push(Style::named(style).map_or_else(|| style.to_owned(), |s| s.name().to_owned()));
+        }
+        match (self.hands_enabled, &self.hands_mode) {
+            (Some(false), _) => out.push("Camera off".into()),
+            (_, Some(mode)) => {
+                out.push(format!("{} hands", Mode::named(mode).map_or_else(|| capitalized(mode), |m| m.name().into())));
+            }
+            (Some(true), None) => out.push("Hands".into()),
+            (None, None) => {}
         }
         out.extend(self.omarchy_theme.as_ref().filter(|t| !t.is_empty()).map(|t| format!("{t} theme")));
         out
@@ -251,6 +265,47 @@ impl Style {
     }
 }
 
+/// What hands in front of the camera are for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Desktop,
+    Spatial,
+    Passthrough,
+}
+
+impl Mode {
+    pub const ALL: [Self; 3] = [Self::Desktop, Self::Spatial, Self::Passthrough];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Spatial => "spatial",
+            Self::Passthrough => "passthrough",
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Desktop => "Desktop",
+            Self::Spatial => "Spatial",
+            Self::Passthrough => "Passthrough",
+        }
+    }
+    pub fn note(self) -> &'static str {
+        match self {
+            Self::Desktop => {
+                "Shortcuts, with or without glasses: swipe between workspaces, twist for volume or brightness, open palm to pause"
+            }
+            Self::Spatial => {
+                "Pinch, zoom and orbit go straight to Holofacts and to CAD in parts. Desktop shortcuts are off."
+            }
+            Self::Passthrough => "Joints and gestures go out over holos.sock only. Nothing on the desktop reacts.",
+        }
+    }
+    pub fn named(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.id() == id)
+    }
+}
+
 /// The middle colour temperature. Lower is warmer.
 pub const COLOR_STANDARD: u32 = 4;
 
@@ -275,6 +330,8 @@ pub struct Live {
     pub device: Option<Device>,
     pub worn: Worn,
     pub pose: Option<Pose>,
+    /// Left out by daemons from before hand tracking.
+    pub hands: Option<Hands>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -284,6 +341,133 @@ pub struct Device {
     pub interface: Option<String>,
     pub peer: Option<String>,
     pub imu_hz: Option<f64>,
+    pub brand: Option<String>,
+    pub driver: Option<String>,
+    pub transport: Option<String>,
+    pub capabilities: Option<DeviceCapabilities>,
+}
+
+impl Device {
+    /// Whose glasses they are and how they are reached: `XREAL · X1 TCP`.
+    pub fn badge(&self) -> Option<String> {
+        let told = |v: &Option<String>| v.clone().filter(|v| !v.is_empty());
+        let brand = told(&self.brand).map(|b| match b.to_ascii_lowercase().as_str() {
+            "xreal" => "XREAL".into(),
+            "viture" => "VITURE".into(),
+            "rokid" => "Rokid".into(),
+            "rayneo" => "RayNeo".into(),
+            "generic" => "AR glasses".into(),
+            _ => b,
+        })?;
+        let link =
+            told(&self.transport).or_else(|| told(&self.driver)).map(|t| match t.to_ascii_lowercase().as_str() {
+                "tcp_x1" | "x1_tcp" => "X1 TCP".into(),
+                "usb_hid" => "USB HID".into(),
+                "websocket_xr" => "WebSocket".into(),
+                _ => t,
+            });
+        Some(link.map_or_else(|| brand.clone(), |link| format!("{brand} · {link}")))
+    }
+}
+
+/// What these glasses can do. Whatever the daemon says nothing about counts as there, so that a
+/// control only goes away when it is known not to work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(from = "BTreeMap<String, Value>")]
+pub struct DeviceCapabilities {
+    pub brightness: bool,
+    pub dimmer: bool,
+    pub color_temp: bool,
+    pub ultrawide: bool,
+    pub stabilizer: bool,
+    pub mode_3d: bool,
+    pub screen_size_distance: bool,
+    pub auto_shutdown: bool,
+    pub proximity_sleep: bool,
+    pub recenter: bool,
+}
+
+impl Default for DeviceCapabilities {
+    fn default() -> Self {
+        BTreeMap::new().into()
+    }
+}
+
+impl From<BTreeMap<String, Value>> for DeviceCapabilities {
+    /// The daemon writes `has_brightness` and the like; the bare names are read too.
+    fn from(told: BTreeMap<String, Value>) -> Self {
+        let has = |name: &str| {
+            let value = told.get(&format!("has_{name}")).or_else(|| told.get(name));
+            value.and_then(Value::as_bool) != Some(false)
+        };
+        Self {
+            brightness: has("brightness"),
+            dimmer: has("dimmer"),
+            color_temp: has("color_temp"),
+            ultrawide: has("ultrawide"),
+            stabilizer: has("stabilizer"),
+            mode_3d: has("mode_3d"),
+            screen_size_distance: has("screen_size_distance") && has("screen_size") && has("screen_distance"),
+            auto_shutdown: has("auto_shutdown"),
+            proximity_sleep: has("proximity_sleep"),
+            recenter: has("recenter"),
+        }
+    }
+}
+
+/// What the camera sees of the hands. It works without glasses.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Hands {
+    pub enabled: bool,
+    pub active: bool,
+    pub mode: String,
+    pub source: String,
+    pub fps: f32,
+    pub sleeping: bool,
+    pub models_ready: bool,
+    pub error: Option<String>,
+    pub hands: Vec<TrackedHand>,
+    pub gesture: GestureState,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct TrackedHand {
+    pub id: u32,
+    pub handedness: String,
+    pub confidence: f32,
+    /// The 21 joints of MediaPipe, each from 0 to 1 across the picture and down it.
+    pub landmarks: Vec<[f32; 3]>,
+    pub palm_center: [f32; 3],
+    pub palm_width: f32,
+    pub wrist_roll_deg: f32,
+    pub pinch_ratio: f32,
+    pub pinched: bool,
+    pub open_palm: bool,
+    pub pointing: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct GestureState {
+    pub kind: String,
+    pub active: bool,
+    pub delta: [f32; 3],
+    pub roll_delta_deg: f32,
+    pub cursor: [f32; 2],
+    pub dwell_progress: f32,
+}
+
+impl GestureState {
+    /// `two_hand_zoom` as `Two-Hand Zoom`. Nothing while there is no gesture.
+    pub fn name(&self) -> Option<String> {
+        if matches!(self.kind.as_str(), "" | "none") {
+            return None;
+        }
+        let words: Vec<String> = self.kind.split('_').map(capitalized).collect();
+        Some(words.join(" ").replace("Two Hand", "Two-Hand"))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -347,6 +531,62 @@ mod tests {
         assert_eq!(c.flag("audio.switch_mic"), None, "never reported, so never invented");
         c.assume("worn.still_gyro_rms", 0.005);
         assert_eq!(c.sensitivity(), None, "hand-tuned");
+    }
+
+    #[test]
+    fn a_state_with_hands_is_read_as_the_daemon_writes_it() {
+        let live: Live = serde_json::from_value(serde_json::json!({
+            "v": 2, "type": "state", "ts_ms": 1, "connected": false, "device": null,
+            "worn": {"state": "unknown", "worn": false, "confidence": 0.0, "source": "none", "since_ms": 0, "motion": null},
+            "pose": null,
+            "hands": {"enabled": true, "active": true, "mode": "desktop", "source": "webcam", "fps": 24.8,
+                "sleeping": false, "models_ready": true,
+                "hands": [{"id": 1, "handedness": "right", "confidence": 0.97, "landmarks": vec![[0.5, 0.4, 0.0]; 21],
+                    "palm_center": [0.5, 0.5, 0.0], "palm_width": 0.15, "palm_normal": [0.0, 0.0, 1.0],
+                    "wrist_roll_deg": -4.0, "pinch_ratio": 0.31, "pinched": true, "open_palm": false,
+                    "pointing": false, "velocity": [0.0, 0.0, 0.0]}],
+                "gesture": {"kind": "two_hand_zoom", "active": true, "delta": [0.0, 0.0, 0.4], "roll_delta_deg": 0.0,
+                    "cursor": [0.5, 0.5], "dwell_progress": 0.0}}
+        }))
+        .unwrap();
+        let hands = live.hands.unwrap();
+        assert!(hands.enabled && hands.models_ready && hands.error.is_none());
+        assert_eq!((hands.hands[0].landmarks.len(), hands.hands[0].pinched), (21, true));
+        assert_eq!(hands.gesture.name().as_deref(), Some("Two-Hand Zoom"));
+        assert_eq!(GestureState { kind: "none".into(), ..Default::default() }.name(), None);
+
+        let v1: Live =
+            serde_json::from_str(r#"{"v":1,"type":"state","connected":false,"device":null,"pose":null}"#).unwrap();
+        assert_eq!(v1, Live::default());
+    }
+
+    #[test]
+    fn glasses_lack_only_what_the_daemon_says_they_lack() {
+        let device = |v| serde_json::from_value::<Device>(v).unwrap();
+        let old = device(serde_json::json!({"product": "XREAL 1S"}));
+        assert_eq!((old.capabilities, old.badge()), (None, None));
+
+        // As `DeviceCapabilities` in `src/drivers/mod.rs` is written out.
+        let viture = device(serde_json::json!({"brand": "viture", "transport": "usb_hid", "driver": "viture_hid",
+            "capabilities": {"dof": 3, "has_brightness": false, "brightness_levels": null, "has_dimmer": true,
+                "has_color_temp": false, "has_mode_3d": true, "has_screen_size": false, "has_screen_distance": false,
+                "has_recenter": false}}));
+        assert_eq!(viture.badge().as_deref(), Some("VITURE · USB HID"));
+        let can = viture.capabilities.unwrap();
+        assert!(can.dimmer && can.mode_3d && can.ultrawide, "unsaid is there");
+        assert!(!(can.brightness || can.color_temp || can.screen_size_distance || can.recenter));
+
+        let bare = device(serde_json::json!({"capabilities": {"brightness": false, "screen_size_distance": false}}));
+        let can = bare.capabilities.unwrap();
+        assert!(!can.brightness && !can.screen_size_distance && can.dimmer);
+    }
+
+    #[test]
+    fn a_profile_says_what_it_does_with_the_hands() {
+        let told = |v| serde_json::from_value::<Profile>(v).unwrap().summary();
+        assert_eq!(told(serde_json::json!({"hands_enabled": true, "hands_mode": "spatial"})), ["Spatial hands"]);
+        assert_eq!(told(serde_json::json!({"hands_enabled": false, "hands_mode": "desktop"})), ["Camera off"]);
+        assert!(told(serde_json::json!({})).is_empty());
     }
 
     #[test]

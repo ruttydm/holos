@@ -1,12 +1,15 @@
 import QtQuick
 
+// GPU-accelerated 3D parallax layer (`holos-parallax`) — zero software Canvas repaints!
+// Every procedural style (wallpaper_grid, void_stars, cyber_grid) renders as batched Qt Quick
+// scene-graph quads on the GPU, wallpaper textures load lazily only for wallpaper styles,
+// and drop-shadows skip pure-black OLED styles completely.
 Window {
     id: win
     visible: previewMode
     color: "#000000"
-    title: "XREAL 3D Parallax Preview"
+    title: "Holos 3D Parallax Preview"
 
-    // Max pixel shift for the primary background plane at offset == ±1.0
     readonly property real maxShiftX: Math.min(width * 0.055, 58) * parallax.strength
     readonly property real maxShiftY: Math.min(height * 0.055, 42) * parallax.strength
     readonly property real bgDx: -parallax.offsetX * maxShiftX
@@ -23,296 +26,284 @@ Window {
         clip: true
 
         // ====================================================================
-        // STYLE 1 & 2: LIVE OMARCHY WALLPAPER PARALLAX (+ OPTIONAL DEPTH GRID)
+        // STYLE 1 & 2: LIVE OMARCHY WALLPAPER PARALLAX (+ OPTIONAL GPU GRID)
+        // Gated inside a Loader so no decoded wallpaper stays in RAM on OLED styles.
         // ====================================================================
-        Item {
-            visible: win.isWallpaper
+        Loader {
+            active: win.isWallpaper
             anchors.fill: parent
-
-            // Overscanned wallpaper plane (1.16x) so edges never clip even at strength=2.0
-            Image {
-                id: wpImg
-                readonly property real overscan: 1.18
-                width: parent.width * overscan
-                height: parent.height * overscan
-                x: (parent.width - width) * 0.5 + win.bgDx
-                y: (parent.height - height) * 0.5 + win.bgDy
-                source: parallax.wallpaperUrl.toString() !== ""
-                    ? (parallax.wallpaperUrl.toString() + "?rev=" + parallax.wallpaperRev)
-                    : ""
-                sourceSize.width: Math.max(1920, Math.ceil(win.width * 1.25))
-                sourceSize.height: Math.max(1080, Math.ceil(win.height * 1.25))
-                fillMode: Image.PreserveAspectCrop
-                asynchronous: true
-                smooth: true
-                mipmap: false
-                cache: false
-            }
-
-            // Subtle ambient edge vignette for micro-OLED depth focus
-            Rectangle {
+            sourceComponent: Item {
                 anchors.fill: parent
-                gradient: Gradient {
-                    GradientStop { position: 0.0; color: Qt.rgba(0, 0, 0, 0.28) }
-                    GradientStop { position: 0.18; color: Qt.rgba(0, 0, 0, 0.04) }
-                    GradientStop { position: 0.82; color: Qt.rgba(0, 0, 0, 0.04) }
-                    GradientStop { position: 1.0; color: Qt.rgba(0, 0, 0, 0.34) }
+
+                Image {
+                    id: wpImg
+                    readonly property real overscan: 1.18
+                    width: parent.width * overscan
+                    height: parent.height * overscan
+                    x: (parent.width - width) * 0.5 + win.bgDx
+                    y: (parent.height - height) * 0.5 + win.bgDy
+                    source: parallax.wallpaperUrl.toString() !== ""
+                        ? (parallax.wallpaperUrl.toString() + "?rev=" + parallax.wallpaperRev)
+                        : ""
+                    sourceSize.width: Math.max(1920, Math.ceil(win.width * 1.25))
+                    sourceSize.height: Math.max(1080, Math.ceil(win.height * 1.25))
+                    fillMode: Image.PreserveAspectCrop
+                    asynchronous: true
+                    smooth: true
+                    mipmap: false
+                    cache: false
                 }
-            }
 
-            // Mid-depth ambient micro-grid + dust motes plane (1.85x parallax!) for wallpaper_grid
-            Loader {
-                active: win.showGridOverlay
-                anchors.fill: parent
-                sourceComponent: Canvas {
+                // Subtle ambient edge vignette for micro-OLED depth focus
+                Rectangle {
                     anchors.fill: parent
-                    property real dx: win.bgDx * 1.85
-                    property real dy: win.bgDy * 1.85
-                    property real phase: parallax.animPhase
-                    property color accent: parallax.accentColor
-                    onDxChanged: requestPaint()
-                    onDyChanged: requestPaint()
-                    onPhaseChanged: requestPaint()
-                    onAccentChanged: requestPaint()
-                    onWidthChanged: requestPaint()
-                    onHeightChanged: requestPaint()
+                    gradient: Gradient {
+                        GradientStop { position: 0.0; color: Qt.rgba(0, 0, 0, 0.28) }
+                        GradientStop { position: 0.18; color: Qt.rgba(0, 0, 0, 0.04) }
+                        GradientStop { position: 0.82; color: Qt.rgba(0, 0, 0, 0.04) }
+                        GradientStop { position: 1.0; color: Qt.rgba(0, 0, 0, 0.34) }
+                    }
+                }
 
-                    function drawEye(ctx, eyeX, eyeW, ipdShift) {
-                        ctx.save()
-                        ctx.beginPath()
-                        ctx.rect(eyeX, 0, eyeW, height)
-                        ctx.clip()
+                // GPU mid-depth grid + floating dust motes for `wallpaper_grid` (zero Canvas!)
+                Loader {
+                    active: win.showGridOverlay
+                    anchors.fill: parent
+                    sourceComponent: Item {
+                        id: gridLayer
+                        anchors.fill: parent
+                        readonly property real step: 72
+                        readonly property real ox: (((win.bgDx * 1.85) % step) + step) % step
+                        readonly property real oy: (((win.bgDy * 1.85) % step) + step) % step
+                        readonly property int cols: Math.ceil(width / step) + 2
+                        readonly property int rows: Math.ceil(height / step) + 2
 
-                        var step = 72
-                        var ox = (((dx + ipdShift) % step) + step) % step
-                        var oy = ((dy % step) + step) % step
-
-                        // Crisp sparse crosshairs on mid-depth plane
-                        ctx.strokeStyle = Qt.rgba(accent.r, accent.g, accent.b, 0.24).toString()
-                        ctx.lineWidth = 1
-                        ctx.beginPath()
-                        for (var gx = eyeX + ox - step; gx < eyeX + eyeW + step; gx += step) {
-                            for (var gy = oy - step; gy < height + step; gy += step) {
-                                ctx.moveTo(gx - 4, gy)
-                                ctx.lineTo(gx + 4, gy)
-                                ctx.moveTo(gx, gy - 4)
-                                ctx.lineTo(gx, gy + 4)
+                        Repeater {
+                            model: gridLayer.cols
+                            delegate: Rectangle {
+                                required property int index
+                                x: gridLayer.ox + (index - 1) * gridLayer.step
+                                y: 0
+                                width: 1
+                                height: gridLayer.height
+                                color: Qt.rgba(parallax.accentColor.r, parallax.accentColor.g, parallax.accentColor.b, 0.12)
                             }
                         }
-                        ctx.stroke()
 
-                        // Floating near-plane ambient depth dust motes (2.4x parallax + gentle drift)
-                        var nearDx = win.bgDx * 2.4 + ipdShift * 1.4
-                        var nearDy = win.bgDy * 2.4
-                        for (var i = 0; i < 36; i++) {
-                            var sx = ((i * 197.3 + 53) % 1000) / 1000.0 * eyeW
-                            var sy = ((i * 353.7 + 91) % 1000) / 1000.0 * height
-                            var depth = 0.6 + (i % 4) * 0.35
-                            var driftX = Math.sin(phase * 0.7 + i * 1.3) * 14.0 * depth
-                            var driftY = -phase * 10.0 * depth
-                            var px = eyeX + (((sx + nearDx * depth + driftX) % eyeW + eyeW) % eyeW)
-                            var py = ((sy + nearDy * depth + driftY) % height + height) % height
-                            var rad = 1.1 + (i % 3) * 0.65
-                            var twinkle = 0.8 + 0.2 * Math.sin(phase * 1.8 + i)
-                            ctx.fillStyle = Qt.rgba(accent.r, accent.g, accent.b, (0.14 + (i % 3) * 0.08) * twinkle).toString()
-                            ctx.beginPath()
-                            ctx.arc(px, py, rad, 0, Math.PI * 2)
-                            ctx.fill()
+                        Repeater {
+                            model: gridLayer.rows
+                            delegate: Rectangle {
+                                required property int index
+                                x: 0
+                                y: gridLayer.oy + (index - 1) * gridLayer.step
+                                width: gridLayer.width
+                                height: 1
+                                color: Qt.rgba(parallax.accentColor.r, parallax.accentColor.g, parallax.accentColor.b, 0.12)
+                            }
                         }
 
-                        ctx.restore()
-                    }
-
-                    onPaint: {
-                        var ctx = getContext("2d")
-                        ctx.clearRect(0, 0, width, height)
-                        drawEye(ctx, 0, width, 0)
+                        Repeater {
+                            model: 36
+                            delegate: Rectangle {
+                                required property int index
+                                readonly property real sx: ((index * 197.3 + 53) % 1000) / 1000.0
+                                readonly property real sy: ((index * 353.7 + 91) % 1000) / 1000.0
+                                readonly property real depth: 0.6 + (index % 4) * 0.35
+                                readonly property real rad: 1.2 + (index % 3) * 0.65
+                                readonly property real driftX: Math.sin(parallax.animPhase * 0.7 + index * 1.3) * 14.0 * depth
+                                readonly property real driftY: -parallax.animPhase * 10.0 * depth
+                                width: rad * 2
+                                height: rad * 2
+                                radius: rad
+                                x: (((sx * gridLayer.width + win.bgDx * 2.4 * depth + driftX) % Math.max(1, gridLayer.width)) + Math.max(1, gridLayer.width)) % Math.max(1, gridLayer.width) - rad
+                                y: (((sy * gridLayer.height + win.bgDy * 2.4 * depth + driftY) % Math.max(1, gridLayer.height)) + Math.max(1, gridLayer.height)) % Math.max(1, gridLayer.height) - rad
+                                color: parallax.accentColor
+                                opacity: (0.16 + (index % 3) * 0.08) * (0.8 + 0.2 * Math.sin(parallax.animPhase * 1.8 + index))
+                            }
+                        }
                     }
                 }
             }
         }
 
         // ====================================================================
-        // STYLE 3: SPATIAL VOID — 3-LAYER 3D STARFIELD ON PURE #000000 OLED
+        // STYLE 3: SPATIAL VOID — 3-LAYER GPU 3D STARFIELD ON PURE #000000 OLED
         // (Pure #000000 is optically transparent on birdbath Micro-OLEDs!)
         // ====================================================================
         Loader {
             active: win.isVoidStars
             anchors.fill: parent
-            sourceComponent: Canvas {
+            sourceComponent: Item {
+                id: voidLayer
                 anchors.fill: parent
-                property real dx: win.bgDx
-                property real dy: win.bgDy
-                property real phase: parallax.animPhase
-                property color accent: parallax.accentColor
-                property color cyan: parallax.cyanColor
-                property color fg: parallax.fgColor
-                onDxChanged: requestPaint()
-                onDyChanged: requestPaint()
-                onPhaseChanged: requestPaint()
-                onAccentChanged: requestPaint()
-                onWidthChanged: requestPaint()
-                onHeightChanged: requestPaint()
 
-                function drawEye(ctx, eyeX, eyeW, ipdShift) {
-                    ctx.save()
-                    ctx.beginPath()
-                    ctx.rect(eyeX, 0, eyeW, height)
-                    ctx.clip()
-
-                    // 3 distinct depth planes (far 0.45x, mid 1.15x, near 2.3x) with slow cosmic drift
-                    var layers = [
-                        { count: 70, factor: 0.45, drift: 4.0,  radius: 1.0, alpha: 0.35, tint: fg },
-                        { count: 48, factor: 1.15, drift: 11.0, radius: 1.6, alpha: 0.55, tint: accent },
-                        { count: 26, factor: 2.30, drift: 22.0, radius: 2.4, alpha: 0.72, tint: cyan }
-                    ]
-
-                    for (var l = 0; l < layers.length; l++) {
-                        var cfg = layers[l]
-                        for (var i = 0; i < cfg.count; i++) {
-                            var seed = (l + 1) * 131 + i
-                            var bx = ((seed * 269.73) % 1000) / 1000.0 * eyeW
-                            var by = ((seed * 521.41) % 1000) / 1000.0 * height
-                            var px = eyeX + (((bx + (dx + ipdShift) * cfg.factor + phase * cfg.drift) % eyeW + eyeW) % eyeW)
-                            var py = ((by + dy * cfg.factor - phase * cfg.drift * 0.25) % height + height) % height
-                            var twinkle = 0.78 + 0.22 * Math.sin(phase * 1.9 + seed * 0.7)
-                            ctx.fillStyle = Qt.rgba(cfg.tint.r, cfg.tint.g, cfg.tint.b, cfg.alpha * twinkle).toString()
-                            ctx.beginPath()
-                            ctx.arc(px, py, cfg.radius, 0, Math.PI * 2)
-                            ctx.fill()
-                        }
-                    }
-
-                    ctx.restore()
+                Rectangle {
+                    anchors.fill: parent
+                    color: "#000000"
                 }
 
-                onPaint: {
-                    var ctx = getContext("2d")
-                    ctx.fillStyle = "#000000"
-                    ctx.fillRect(0, 0, width, height)
-                    drawEye(ctx, 0, width, 0)
+                // 144 batched GPU star quads across 3 depth planes (70 far, 48 mid, 26 near)
+                Repeater {
+                    model: 144
+                    delegate: Rectangle {
+                        required property int index
+                        readonly property int tier: index < 70 ? 0 : (index < 118 ? 1 : 2)
+                        readonly property int localIdx: tier === 0 ? index : (tier === 1 ? index - 70 : index - 118)
+                        readonly property int seed: (tier + 1) * 131 + localIdx
+                        readonly property real factor: tier === 0 ? 0.45 : (tier === 1 ? 1.15 : 2.30)
+                        readonly property real drift: tier === 0 ? 4.0 : (tier === 1 ? 11.0 : 22.0)
+                        readonly property real rad: tier === 0 ? 1.0 : (tier === 1 ? 1.6 : 2.4)
+                        readonly property real baseAlpha: tier === 0 ? 0.35 : (tier === 1 ? 0.55 : 0.72)
+                        readonly property real bx: ((seed * 269.73) % 1000) / 1000.0
+                        readonly property real by: ((seed * 521.41) % 1000) / 1000.0
+                        readonly property real w: Math.max(1, voidLayer.width)
+                        readonly property real h: Math.max(1, voidLayer.height)
+
+                        width: rad * 2
+                        height: rad * 2
+                        radius: rad
+                        color: tier === 0 ? parallax.fgColor : (tier === 1 ? parallax.accentColor : parallax.cyanColor)
+                        opacity: baseAlpha * (0.78 + 0.22 * Math.sin(parallax.animPhase * 1.9 + seed * 0.7))
+                        x: (((bx * w + win.bgDx * factor + parallax.animPhase * drift) % w) + w) % w - rad
+                        y: (((by * h + win.bgDy * factor - parallax.animPhase * drift * 0.25) % h) + h) % h - rad
+                    }
                 }
             }
         }
 
         // ====================================================================
-        // STYLE 4: CYBER HORIZON — ANIMATED 3D PERSPECTIVE FLOOR & CEILING GRID
+        // STYLE 4: CYBER HORIZON — GPU 3D PERSPECTIVE FLOOR & CEILING GRID
         // ====================================================================
         Loader {
             active: win.isCyberGrid
             anchors.fill: parent
-            sourceComponent: Canvas {
+            sourceComponent: Item {
+                id: cyberLayer
                 anchors.fill: parent
-                property real dx: win.bgDx
-                property real dy: win.bgDy
-                property real roll: parallax.rollDeg
-                property real phase: parallax.animPhase
-                property color bg: parallax.bgColor
-                property color accent: parallax.accentColor
-                property color cyan: parallax.cyanColor
-                onDxChanged: requestPaint()
-                onDyChanged: requestPaint()
-                onRollChanged: requestPaint()
-                onPhaseChanged: requestPaint()
-                onAccentChanged: requestPaint()
-                onWidthChanged: requestPaint()
-                onHeightChanged: requestPaint()
 
-                function drawEye(ctx, eyeX, eyeW, ipdShift) {
-                    ctx.save()
-                    ctx.beginPath()
-                    ctx.rect(eyeX, 0, eyeW, height)
-                    ctx.clip()
+                Rectangle {
+                    anchors.fill: parent
+                    color: "#000000"
+                }
 
-                    var cx = eyeX + eyeW * 0.5
-                    var cy = height * 0.5
-                    ctx.translate(cx, cy)
-                    ctx.rotate(-roll * Math.PI / 180.0 * 0.5)
-                    ctx.translate(-cx, -cy)
+                Item {
+                    id: cyberPlane
+                    anchors.fill: parent
+                    rotation: -parallax.rollDeg * 0.5
+                    transformOrigin: Item.Center
 
-                    var vpX = cx + (dx + ipdShift) * 2.2
-                    var vpY = cy + dy * 1.9
+                    readonly property real vpX: width * 0.5 + win.bgDx * 2.2
+                    readonly property real vpY: height * 0.5 + win.bgDy * 1.9
+                    readonly property real scrollFrac: (parallax.animPhase * 0.85) % 1.0
+                    readonly property real pulse: 0.14 + 0.04 * Math.sin(parallax.animPhase * 1.4)
 
-                    // Subtle breathing horizon glow
-                    var pulse = 0.14 + 0.04 * Math.sin(phase * 1.4)
-                    var grad = ctx.createLinearGradient(0, vpY - 120, 0, vpY + 120)
-                    grad.addColorStop(0.0, "rgba(0,0,0,0)")
-                    grad.addColorStop(0.5, Qt.rgba(accent.r, accent.g, accent.b, pulse).toString())
-                    grad.addColorStop(1.0, "rgba(0,0,0,0)")
-                    ctx.fillStyle = grad
-                    ctx.fillRect(eyeX - 120, vpY - 120, eyeW + 240, 240)
-
-                    // Faint distant starlight along horizon band
-                    for (var s = 0; s < 24; s++) {
-                        var sx = eyeX + (((s * 313.7 + phase * 6.0 + dx * 0.4) % eyeW + eyeW) % eyeW)
-                        var sy = vpY + (((s * 179.3) % 140) - 70)
-                        var sa = 0.18 + 0.14 * Math.sin(phase * 2.1 + s)
-                        ctx.fillStyle = Qt.rgba(cyan.r, cyan.g, cyan.b, sa).toString()
-                        ctx.beginPath()
-                        ctx.arc(sx, sy, 1.1, 0, Math.PI * 2)
-                        ctx.fill()
+                    // Breathing horizon glow
+                    Rectangle {
+                        x: -160
+                        y: cyberPlane.vpY - 120
+                        width: cyberPlane.width + 320
+                        height: 240
+                        gradient: Gradient {
+                            GradientStop { position: 0.0; color: "transparent" }
+                            GradientStop { position: 0.5; color: Qt.rgba(parallax.accentColor.r, parallax.accentColor.g, parallax.accentColor.b, cyberPlane.pulse) }
+                            GradientStop { position: 1.0; color: "transparent" }
+                        }
                     }
 
-                    // Continuous perspective glide along floor & ceiling depth rails
-                    var scrollFrac = (phase * 0.85) % 1.0
-                    var rows = 12
-                    for (var side = -1; side <= 1; side += 2) {
-                        var edgeY = side > 0 ? height + 120 : -120
-                        var planeColor = side > 0 ? accent : cyan
-
-                        // Horizontal depth lines gliding forward in quadratic perspective
-                        for (var r = 0; r < rows; r++) {
-                            var u = (r + scrollFrac) / rows
-                            var t = u * u
-                            var ly = vpY + (edgeY - vpY) * t
-                            ctx.strokeStyle = Qt.rgba(planeColor.r, planeColor.g, planeColor.b, 0.06 + 0.36 * t).toString()
-                            ctx.lineWidth = 0.9 + 0.7 * t
-                            ctx.beginPath()
-                            ctx.moveTo(eyeX - 120, ly)
-                            ctx.lineTo(eyeX + eyeW + 120, ly)
-                            ctx.stroke()
+                    // Faint distant starlight along horizon band
+                    Repeater {
+                        model: 24
+                        delegate: Rectangle {
+                            required property int index
+                            readonly property real w: Math.max(1, cyberPlane.width)
+                            width: 2.2
+                            height: 2.2
+                            radius: 1.1
+                            color: parallax.cyanColor
+                            opacity: 0.18 + 0.14 * Math.sin(parallax.animPhase * 2.1 + index)
+                            x: (((index * 313.7 + parallax.animPhase * 6.0 + win.bgDx * 0.4) % w) + w) % w
+                            y: cyberPlane.vpY + (((index * 179.3) % 140) - 70)
                         }
+                    }
 
-                        // Converging radial depth rails
-                        var cols = 16
-                        for (var c = -cols; c <= cols; c++) {
-                            var endX = vpX + c * (eyeW / 7.5)
-                            ctx.strokeStyle = Qt.rgba(planeColor.r, planeColor.g, planeColor.b, 0.24).toString()
-                            ctx.lineWidth = 1.0
-                            ctx.beginPath()
-                            ctx.moveTo(vpX, vpY)
-                            ctx.lineTo(endX, edgeY)
-                            ctx.stroke()
+                    // Floor & ceiling horizontal perspective depth rails (24 GPU quads)
+                    Repeater {
+                        model: 24
+                        delegate: Rectangle {
+                            required property int index
+                            readonly property bool isFloor: index < 12
+                            readonly property int rowIdx: isFloor ? index : (index - 12)
+                            readonly property real u: (rowIdx + cyberPlane.scrollFrac) / 12.0
+                            readonly property real t: u * u
+                            readonly property real edgeY: isFloor ? (cyberPlane.height + 120) : -120
+                            x: -160
+                            y: cyberPlane.vpY + (edgeY - cyberPlane.vpY) * t
+                            width: cyberPlane.width + 320
+                            height: 0.9 + 0.7 * t
+                            color: isFloor ? parallax.accentColor : parallax.cyanColor
+                            opacity: 0.06 + 0.36 * t
+                        }
+                    }
+
+                    // Converging radial floor rails (21 GPU rotated quads)
+                    Repeater {
+                        model: 21
+                        delegate: Rectangle {
+                            required property int index
+                            readonly property int colOffset: index - 10
+                            readonly property real dxRay: colOffset * (cyberPlane.width / 7.5)
+                            readonly property real dyRay: (cyberPlane.height + 120) - cyberPlane.vpY
+                            readonly property real len: Math.sqrt(dxRay * dxRay + dyRay * dyRay)
+                            x: cyberPlane.vpX - 0.5
+                            y: cyberPlane.vpY
+                            width: 1.0
+                            height: Math.max(1, len)
+                            transformOrigin: Item.Top
+                            rotation: -Math.atan2(dxRay, Math.max(1, dyRay)) * 180.0 / Math.PI
+                            color: parallax.accentColor
+                            opacity: 0.24
+                        }
+                    }
+
+                    // Converging radial ceiling rails (21 GPU rotated quads)
+                    Repeater {
+                        model: 21
+                        delegate: Rectangle {
+                            required property int index
+                            readonly property int colOffset: index - 10
+                            readonly property real dxRay: colOffset * (cyberPlane.width / 7.5)
+                            readonly property real dyRay: cyberPlane.vpY + 120
+                            readonly property real len: Math.sqrt(dxRay * dxRay + dyRay * dyRay)
+                            x: cyberPlane.vpX - 0.5
+                            y: cyberPlane.vpY - Math.max(1, len)
+                            width: 1.0
+                            height: Math.max(1, len)
+                            transformOrigin: Item.Bottom
+                            rotation: Math.atan2(dxRay, Math.max(1, dyRay)) * 180.0 / Math.PI
+                            color: parallax.cyanColor
+                            opacity: 0.22
                         }
                     }
 
                     // Crisp horizon line
-                    ctx.strokeStyle = Qt.rgba(accent.r, accent.g, accent.b, 0.55).toString()
-                    ctx.lineWidth = 1.5
-                    ctx.beginPath()
-                    ctx.moveTo(eyeX - 120, vpY)
-                    ctx.lineTo(eyeX + eyeW + 120, vpY)
-                    ctx.stroke()
-
-                    ctx.restore()
-                }
-
-                onPaint: {
-                    var ctx = getContext("2d")
-                    ctx.fillStyle = "#000000"
-                    ctx.fillRect(0, 0, width, height)
-                    drawEye(ctx, 0, width, 0)
+                    Rectangle {
+                        x: -160
+                        y: cyberPlane.vpY - 0.75
+                        width: cyberPlane.width + 320
+                        height: 1.5
+                        color: parallax.accentColor
+                        opacity: 0.55
+                    }
                 }
             }
         }
 
         // ====================================================================
-        // FLOATING-TILE CAST DROP SHADOWS (ON MOVING BACKGROUND, BEHIND TILES)
-        // Shifts opposite the background plane so every Hyprland tile looks
-        // physically suspended above the 3D background!
+        // FLOATING-TILE CAST DROP SHADOWS (WALLPAPER STYLES ONLY)
+        // Skipped on pure-black OLED styles where black shadows are invisible.
         // ====================================================================
         Repeater {
-            model: parallax.tileShadows ? parallax.windowRects : []
+            model: (win.isWallpaper && parallax.tileShadows) ? parallax.windowRects : []
             delegate: Item {
                 required property var modelData
                 readonly property real elevation: modelData.floating ? 1.85 : (modelData.active ? 1.35 : 0.95)
@@ -323,7 +314,6 @@ Window {
                 readonly property real baseW: modelData.w
                 readonly property real baseH: modelData.h
 
-                // 3-tier feathered GPU shadow quad (fast, crisp, zero shader compilation overhead)
                 Rectangle {
                     x: baseX - 18 * elevation
                     y: baseY - 14 * elevation
@@ -349,8 +339,6 @@ Window {
                     color: Qt.rgba(0, 0, 0, 0.30)
                 }
 
-                // In preview mode only, draw sleek mock frosted glass panes over the cast shadows
-                // so we can visually verify the exact 3D floating-tile depth effect!
                 Rectangle {
                     visible: previewMode
                     x: modelData.x

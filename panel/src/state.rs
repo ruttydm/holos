@@ -3,16 +3,21 @@
 //! A change shows at once, goes out as a [`Command`], and is then replaced by what the source
 //! itself says. If it failed, that puts the control back.
 
+use std::time::{Duration, Instant};
+
 use rune::{LiveRegion, TextEdit, Tx};
 
-use crate::model::{Config, Display, Glasses, Live, Profiles, Sensitivity, on_off};
-use crate::system::{Answer, Command, First, GLIDE, HIDDEN_HZ, MOVING_HZ, QUIET_HZ, REPLUG, Source, System};
+use crate::model::{Config, DeviceCapabilities, Display, Glasses, Hands, Live, Mode, Profiles, Sensitivity, on_off};
+use crate::system::{
+    Answer, Command, DISPLAY, First, GLIDE, HIDDEN_HZ, HOLOS, MOVING_HZ, QUIET_HZ, REPLUG, Source, System,
+};
 use crate::theme::{Look, Palette};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
     #[default]
     Glasses,
+    Hands,
     Desktop,
     Profiles,
     Automation,
@@ -20,11 +25,13 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Self; 5] = [Self::Glasses, Self::Desktop, Self::Profiles, Self::Automation, Self::Sensors];
+    pub const ALL: [Self; 6] =
+        [Self::Glasses, Self::Hands, Self::Desktop, Self::Profiles, Self::Automation, Self::Sensors];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Glasses => "Glasses",
+            Self::Hands => "Hands",
             Self::Desktop => "Desktop",
             Self::Profiles => "Profiles",
             Self::Automation => "Automation",
@@ -36,6 +43,7 @@ impl Tab {
     pub fn named(name: &str) -> Option<Self> {
         Some(match name.trim().to_ascii_lowercase().as_str() {
             "glasses" | "optics" => Self::Glasses,
+            "hands" | "gestures" | "camera" => Self::Hands,
             "desktop" | "display" | "parallax" => Self::Desktop,
             "profiles" | "profile" => Self::Profiles,
             "sense" | "automation" => Self::Automation,
@@ -49,6 +57,28 @@ pub struct Toast {
     pub text: String,
     pub error: bool,
     until: f64,
+}
+
+/// What was last asked of the camera. It shows until the daemon says the same, but not for longer
+/// than [`Asked::PATIENCE`]: whether a camera is on must not be wishful.
+#[derive(Default)]
+struct Asked {
+    camera: Option<bool>,
+    mode: Option<Mode>,
+    since: Option<Instant>,
+}
+
+impl Asked {
+    const PATIENCE: Duration = Duration::from_secs(2);
+
+    fn settle(&mut self, told: Option<&Hands>) {
+        if self.since.is_some_and(|since| since.elapsed() > Self::PATIENCE) {
+            *self = Self::default();
+        }
+        let Some(told) = told else { return };
+        self.camera = self.camera.filter(|on| *on != told.enabled);
+        self.mode = self.mode.filter(|mode| mode.id() != told.mode);
+    }
 }
 
 /// Where commands go.
@@ -74,7 +104,10 @@ pub struct State {
     pub note: TextEdit,
     /// The profile whose deletion waits for a second click.
     pub deleting: Option<String>,
+    /// The models that find hands in a picture are being fetched.
+    pub downloading: bool,
     pub out: Out,
+    asked: Asked,
     hidden: bool,
 }
 
@@ -94,7 +127,9 @@ impl State {
             name: TextEdit::new(""),
             note: TextEdit::new(""),
             deleting: None,
+            downloading: false,
             out,
+            asked: Asked::default(),
             hidden: false,
         };
         for answer in first.answers {
@@ -120,13 +155,22 @@ impl State {
     }
 
     pub fn hear(&mut self, live: Option<Live>) -> bool {
-        let shown = |l: &Option<Live>| l.as_ref().map(|l| (l.connected, l.worn.state.clone()));
+        /// What shows on every page: the light in the sidebar, and what the glasses can do.
+        fn shown(live: &Option<Live>) -> impl PartialEq + '_ {
+            live.as_ref().map(|l| {
+                let device = l.device.as_ref().map(|d| (&d.product, &d.brand, &d.transport, &d.capabilities));
+                let hands = l.hands.as_ref().map(|h| (h.enabled, &h.mode, h.active, h.error.is_some()));
+                (l.connected, &l.worn.state, device, hands)
+            })
+        }
+        let before = (self.camera_on(), self.hands_mode());
         let changed = match self.tab {
-            Tab::Sensors => self.live != live,
+            Tab::Sensors | Tab::Hands => self.live != live,
             _ => shown(&self.live) != shown(&live),
         };
         self.live = live;
-        changed && !self.hidden
+        self.asked.settle(self.live.as_ref().and_then(|l| l.hands.as_ref()));
+        (changed || before != (self.camera_on(), self.hands_mode())) && !self.hidden
     }
 
     pub fn set_palette(&mut self, palette: Palette, tx: &mut Tx) -> bool {
@@ -136,6 +180,12 @@ impl State {
             tx.color_motion(rune::tok::motion::CALM);
         }
         changed
+    }
+
+    /// A command failed. What it was to change is as it was.
+    pub fn failed(&mut self, why: String, tx: &mut Tx) -> bool {
+        self.asked = Asked::default();
+        self.say(why, true, tx)
     }
 
     pub fn say(&mut self, text: String, error: bool, tx: &mut Tx) -> bool {
@@ -186,7 +236,7 @@ impl State {
         if let Out::System(system) = &self.out {
             system.set_rate(match (self.hidden, self.tab) {
                 (true, _) => HIDDEN_HZ,
-                (false, Tab::Sensors) => MOVING_HZ,
+                (false, Tab::Sensors | Tab::Hands) => MOVING_HZ,
                 _ => QUIET_HZ,
             });
         }
@@ -203,6 +253,27 @@ impl State {
     /// Whether the settings in the glasses can be changed now.
     pub fn in_reach(&self) -> bool {
         self.plugged_in() && self.control_allowed()
+    }
+    /// Whether there are glasses at all, even if their settings can't be read.
+    pub fn has_glasses(&self) -> bool {
+        self.plugged_in() || self.live.as_ref().is_some_and(|l| l.connected)
+    }
+    /// What the glasses can do: everything, unless the daemon knows better.
+    pub fn can(&self) -> DeviceCapabilities {
+        let device = self.live.as_ref().filter(|l| l.connected).and_then(|l| l.device.as_ref());
+        device.and_then(|d| d.capabilities).unwrap_or_default()
+    }
+    pub fn hands(&self) -> Option<&Hands> {
+        self.live.as_ref()?.hands.as_ref()
+    }
+    /// Whether the camera looks for hands. The daemon knows; the config is what it starts with.
+    pub fn camera_on(&self) -> Option<bool> {
+        self.asked.camera.or_else(|| self.hands().map(|h| h.enabled)).or_else(|| self.flag("hands.enabled"))
+    }
+    pub fn hands_mode(&self) -> Option<Mode> {
+        let told = || self.hands().and_then(|h| Mode::named(&h.mode));
+        let saved = || self.config.as_ref()?.text("hands.mode").and_then(Mode::named);
+        self.asked.mode.or_else(told).or_else(saved)
     }
     pub fn flag(&self, key: &str) -> Option<bool> {
         self.config.as_ref()?.flag(key)
@@ -244,7 +315,7 @@ impl State {
             assume(g);
         }
         let args = ["glasses", "set", setting, value];
-        self.run(Command::new("xreal-sense", &args, &[Source::Glasses]).sets());
+        self.run(Command::new(HOLOS, &args, &[Source::Glasses]).sets());
     }
     /// The same for a setting that makes the glasses reconnect as another display.
     fn set_mode(&mut self, setting: &str, value: &str, assume: impl FnOnce(&mut Glasses)) {
@@ -252,7 +323,7 @@ impl State {
             assume(g);
         }
         let args = ["glasses", "set", setting, value];
-        self.run(Command::new("xreal-sense", &args, &Source::ALL).sets().settles(REPLUG));
+        self.run(Command::new(HOLOS, &args, &Source::ALL).sets().settles(REPLUG));
     }
 
     pub fn set_brightness(&mut self, level: u32) {
@@ -288,7 +359,7 @@ impl State {
     }
     fn move_screen(&mut self, setting: &str, value: &str) {
         let args = ["glasses", "set", setting, value];
-        self.run(Command::new("xreal-sense", &args, &[Source::Glasses]).sets().settles(GLIDE));
+        self.run(Command::new(HOLOS, &args, &[Source::Glasses]).sets().settles(GLIDE));
     }
     pub fn set_dimmer(&mut self, mode: &str) {
         self.set_glasses("dimmer", mode, |g| g.dimmer = Some(mode.into()));
@@ -310,11 +381,12 @@ impl State {
     }
 
     pub fn recenter(&mut self) {
-        let args: &[&str] = if self.in_reach() { &["glasses", "recenter"] } else { &["recenter"] };
-        self.run(Command::new("xreal-sense", args, &[]).done("Recentered"));
+        let args: &[&str] =
+            if self.in_reach() && self.can().recenter { &["glasses", "recenter"] } else { &["recenter"] };
+        self.run(Command::new(HOLOS, args, &[]).done("Recentered"));
     }
     pub fn recalibrate(&mut self) {
-        let command = Command::new("xreal-sense", &["recalibrate"], &[]);
+        let command = Command::new(HOLOS, &["recalibrate"], &[]);
         self.run(command.done("Calibrating. Keep the glasses still for a moment."));
     }
 
@@ -324,15 +396,27 @@ impl State {
     pub fn set_number(&mut self, key: &str, value: f64) {
         self.set_config(key, &value.to_string(), value);
     }
-    /// Parallax depth. Each change is written to the daemon's config, so only the last of a drag is.
-    pub fn set_strength(&mut self, value: f32, done: bool) {
-        let value = (value as f64 * 10.0).round() / 10.0;
+    /// A number on a scale. Each change is written to the daemon's config, so only the last of a
+    /// drag is.
+    fn slide(&mut self, key: &str, value: f64, done: bool) {
         if let Some(c) = &mut self.config {
-            c.assume("parallax.strength", value);
+            c.assume(key, value);
         }
         if done {
-            self.set_number("parallax.strength", value);
+            self.set_number(key, value);
         }
+    }
+    /// Parallax depth.
+    pub fn set_strength(&mut self, value: f32, done: bool) {
+        self.slide("parallax.strength", (value as f64 * 10.0).round() / 10.0, done);
+    }
+    /// How far down the picture hands count. Below it they are typing.
+    pub fn set_guard(&mut self, y: f32, done: bool) {
+        self.slide("hands.keyboard_guard_y", hundredths(y), done);
+    }
+    /// How close thumb and finger must come, in widths of the palm.
+    pub fn set_pinch(&mut self, ratio: f32, done: bool) {
+        self.slide("hands.pinch_engage_ratio", hundredths(ratio), done);
     }
     pub fn set_text(&mut self, key: &str, value: &str) {
         self.set_config(key, value, value);
@@ -341,8 +425,47 @@ impl State {
         if let Some(c) = &mut self.config {
             c.assume(key, assumed);
         }
-        self.run(Command::new("xreal-sense", &["config", "set", key, value], &[Source::Config]).sets());
+        self.run(Command::new(HOLOS, &["config", "set", key, value], &[Source::Config]).sets());
     }
+
+    /// Saved as well, like every other switch here: the daemon goes back to what is saved whenever
+    /// its config changes, and would undo it at the next change of any setting.
+    pub fn set_camera(&mut self, on: bool) {
+        if let Some(c) = &mut self.config {
+            c.assume("hands.enabled", on);
+        }
+        self.asked.camera = Some(on);
+        self.asked.since = Some(Instant::now());
+        self.run(Command::new(HOLOS, &["hands", on_off(on), "--save"], &[Source::Config]));
+    }
+    pub fn set_hands_mode(&mut self, mode: Mode) {
+        if let Some(c) = &mut self.config {
+            c.assume("hands.mode", mode.id());
+        }
+        self.asked.mode = Some(mode);
+        self.asked.since = Some(Instant::now());
+        self.run(Command::new(HOLOS, &["hands", "mode", mode.id(), "--save"], &[Source::Config]));
+    }
+    pub fn fetch_models(&mut self) {
+        if !self.downloading {
+            self.downloading = true;
+            self.run(Command::new(HOLOS, &["hands", "setup"], &[]).aside());
+        }
+    }
+    /// The daemon looks for the models only when the camera starts, so it is started again.
+    pub fn models_came(&mut self, result: Result<(), String>, tx: &mut Tx) -> bool {
+        self.downloading = false;
+        if let Err(why) = result {
+            return self.say(why, true, tx);
+        }
+        let on = self.camera_on() == Some(true);
+        self.run(Command::new(HOLOS, &["hands", "off"], &[]));
+        if on {
+            self.set_camera(true);
+        }
+        self.say("Hand models installed".into(), false, tx)
+    }
+
     pub fn set_sensitivity(&mut self, to: Sensitivity) {
         if let Some(c) = &mut self.config {
             c.assume("worn.still_gyro_rms", to.still_gyro_rms());
@@ -351,14 +474,14 @@ impl State {
             }
         }
         let args = ["config", "set", "worn.preset", to.id()];
-        self.run(Command::new("xreal-sense", &args, &[Source::Config]).sets());
+        self.run(Command::new(HOLOS, &args, &[Source::Config]).sets());
     }
 
     fn set_display(&mut self, args: &[&str], assume: impl FnOnce(&mut Display)) {
         if let Some(d) = &mut self.display {
             assume(d);
         }
-        self.run(Command::new("xreal", args, &[Source::Display]).sets());
+        self.run(Command::new(DISPLAY, args, &[Source::Display]).sets());
     }
     pub fn set_laptop_screen(&mut self, on: bool) {
         self.set_display(&["laptop", on_off(on)], |d| d.laptop = Some(on_off(on).into()));
@@ -380,7 +503,7 @@ impl State {
         let Some(p) = &mut self.profiles else { return };
         p.active = Some(id.into());
         let done = format!("{} applied", p.name(id));
-        let command = Command::new("xreal-sense", &["profile", "apply", id], &Source::ALL);
+        let command = Command::new(HOLOS, &["profile", "apply", id], &Source::ALL);
         self.run(command.done(done).settles(REPLUG));
     }
     /// Puts the settings of this moment into a profile that exists.
@@ -406,13 +529,36 @@ impl State {
         if let Some(id) = id {
             args.extend(["--id", id]);
         }
-        self.run(Command::new("xreal-sense", &args, &[Source::Profiles]).done(done));
+        self.run(Command::new(HOLOS, &args, &[Source::Profiles]).done(done));
     }
     pub fn delete_profile(&mut self, id: &str) {
         self.deleting = None;
         let Some(p) = &mut self.profiles else { return };
         let done = format!("{} deleted", p.name(id));
         p.profiles.remove(id);
-        self.run(Command::new("xreal-sense", &["profile", "delete", id], &[Source::Profiles]).done(done));
+        self.run(Command::new(HOLOS, &["profile", "delete", id], &[Source::Profiles]).done(done));
+    }
+}
+
+fn hundredths(v: f32) -> f64 {
+    (v as f64 * 100.0).round() / 100.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scenes;
+
+    #[test]
+    fn a_camera_that_stays_on_is_not_shown_as_off() {
+        let on = scenes::camera(serde_json::json!({}));
+        let mut s = scenes::with_hands(scenes::unplugged(Tab::Glasses), on);
+        let live = s.live.clone();
+        s.set_camera(false);
+        assert!(!s.hear(live.clone()));
+        assert_eq!(s.camera_on(), Some(false), "it may take a moment");
+        s.asked.since = Instant::now().checked_sub(Asked::PATIENCE * 2);
+        assert!(s.hear(live), "though the daemon says nothing new");
+        assert_eq!(s.camera_on(), Some(true));
     }
 }

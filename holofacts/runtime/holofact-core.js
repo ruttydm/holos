@@ -1,5 +1,5 @@
 // Holofacts shared runtime core: viewport mode detection, keyboard controls,
-// mirrored zero-parallax HUD/OSD, and xreal-sense WebSocket head-pose filter.
+// mirrored zero-parallax HUD/OSD, and Holos WebSocket pose and hand input.
 
 export const EYE_WIDTH_PX = 1920;
 export const EYE_HEIGHT_PX = 1080;
@@ -171,6 +171,16 @@ export function ensureHolofactStyles() {
       overflow: hidden;
       pointer-events: none;
     }
+    .hf-hud-eye .hf-hand-ghost {
+      position: absolute;
+      bottom: 3%;
+      right: 3%;
+      width: min(14%, 176px);
+      height: auto;
+      pointer-events: none;
+      opacity: 0.84;
+    }
+    .hf-hand-ghost[hidden] { display: none !important; }
     .hf-hud-bar {
       position: absolute;
       left: 50%;
@@ -388,6 +398,23 @@ export class HeadTrackerClient {
     const params = getUrlParams();
     this.wsUrl = options.wsUrl || cfg.wsUrl || params.get("ws") || "";
     this.onEvent = options.onEvent || null;
+    this.handListeners = new Set();
+    if (options.onHands) this.onHands(options.onHands);
+  }
+
+  onHands(fn) {
+    this.handListeners.add(fn);
+    return () => this.handListeners.delete(fn);
+  }
+
+  _emitHands(msg) {
+    for (const fn of this.handListeners) {
+      try {
+        fn(msg);
+      } catch (error) {
+        console.error("Holofact onHands callback failed", error);
+      }
+    }
   }
 
   start() {
@@ -405,6 +432,8 @@ export class HeadTrackerClient {
           const msg = JSON.parse(ev.data);
           if (msg.type === "pose") {
             this.filter.ingest(msg, performance.now());
+          } else if (msg.type === "hands") {
+            this._emitHands(msg);
           } else if (msg.type === "screen") {
             setScreenScale(msg.scale);
           } else if (msg.type === "event") {
@@ -420,6 +449,7 @@ export class HeadTrackerClient {
       ws.onclose = () => {
         this.ws = null;
         if (!this.closed) {
+          this._emitHands({ type: "hands", hands: [], active: false, gesture: null, ts: Date.now() });
           this.reconnectTimer = setTimeout(() => this._connect(), 1000);
         }
       };
@@ -470,6 +500,7 @@ export class HeadTrackerClient {
 
   dispose() {
     this.closed = true;
+    this.handListeners.clear();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -481,6 +512,31 @@ export class HeadTrackerClient {
       this.ws = null;
     }
   }
+}
+
+// Turn an active swipe into one step, even if it is reported for many frames.
+export function bindHandGestures(viewer, onMotion) {
+  let lastSwipe = -Infinity;
+  let held = null;
+  return viewer.onHands((frame) => {
+    viewer.hud.setHands(frame.hands);
+    if (viewer.gameMode) return;
+    const g = frame.active && !frame.sleeping && frame.mode === "spatial" && frame.gesture?.active
+      ? frame.gesture : null;
+    const swipe = g?.kind === "swipe_left" || g?.kind === "swipe_right" ? g.kind : null;
+    const now = performance.now();
+    if (swipe && swipe !== held && now - lastSwipe >= 600) {
+      lastSwipe = now;
+      if (swipe === "swipe_left") viewer.prevStep();
+      else viewer.nextStep();
+    }
+    held = swipe;
+    onMotion(g);
+  });
+}
+
+export function handDelta(value) {
+  return Number.isFinite(value) ? clamp(value, -0.1, 0.1) : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -565,6 +621,48 @@ export function requestViewerClose(headTracker = null, rootEl = null) {
 // Mirrored Zero-Parallax HUD + Toast
 // ---------------------------------------------------------------------------
 
+// MediaPipe's wrist, five finger chains and knuckle bridge. Fit each hand into
+// its own slot so even a distant hand is legible without covering the scene.
+const HAND_CHAINS = [
+  [0, 1, 2, 3, 4], [0, 5, 6, 7, 8], [5, 9, 10, 11, 12],
+  [9, 13, 14, 15, 16], [13, 17, 18, 19, 20], [17, 0],
+];
+
+function drawHandGhost(canvas, hands) {
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.lineWidth = 2.5;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.strokeStyle = ctx.fillStyle = "#55eaff";
+  const slot = canvas.width / hands.length;
+  hands.forEach(({ landmarks }, index) => {
+    const xs = landmarks.map((p) => p[0]);
+    const ys = landmarks.map((p) => p[1]);
+    const w = Math.max(...xs) - Math.min(...xs);
+    const h = Math.max(...ys) - Math.min(...ys);
+    const scale = Math.min((slot - 22) / Math.max(w, 0.001), (canvas.height - 22) / Math.max(h, 0.001));
+    const centerX = Math.min(...xs) + w / 2;
+    const centerY = Math.min(...ys) + h / 2;
+    const points = landmarks.map(([x, y]) => [
+      slot * (index + 0.5) + (x - centerX) * scale,
+      canvas.height / 2 + (y - centerY) * scale,
+    ]);
+    ctx.beginPath();
+    for (const [first, ...rest] of HAND_CHAINS) {
+      ctx.moveTo(...points[first]);
+      for (const joint of rest) ctx.lineTo(...points[joint]);
+    }
+    ctx.stroke();
+    ctx.beginPath();
+    for (const [x, y] of points) {
+      ctx.moveTo(x + 3.6, y);
+      ctx.arc(x, y, 3.6, 0, Math.PI * 2);
+    }
+    ctx.fill();
+  });
+}
+
 export class HolofactHud {
   constructor(rootEl, options = {}) {
     this.rootEl = rootEl;
@@ -583,6 +681,7 @@ export class HolofactHud {
     this.rootEl.appendChild(this.layer);
 
     this.eyes = [];
+    this.hands = [];
     this._rebuildEyes();
   }
 
@@ -630,6 +729,14 @@ export class HolofactHud {
       const toast = document.createElement("div");
       toast.className = "hf-toast";
       eye.appendChild(toast);
+
+      const ghost = document.createElement("canvas");
+      ghost.className = "hf-hand-ghost";
+      ghost.width = 352;
+      ghost.height = 192;
+      ghost.hidden = true;
+      ghost.setAttribute("aria-hidden", "true");
+      eye.appendChild(ghost);
 
       const bar = document.createElement("div");
       bar.className = "hf-hud-bar";
@@ -688,9 +795,22 @@ export class HolofactHud {
       eye.appendChild(bar);
       this.layer.appendChild(eye);
 
-      this.eyes.push({ eye, toast, bar, playBtn, titleEl, subEl, dotsEl, badgeEl });
+      this.eyes.push({ eye, toast, ghost, bar, playBtn, titleEl, subEl, dotsEl, badgeEl });
     }
+    this.setHands(this.hands);
     this._syncText();
+  }
+
+  setHands(hands) {
+    if (!hands?.length && !this.hands.length) return;
+    this.hands = Array.isArray(hands) ? hands.slice(0, 2).filter((hand) =>
+      Array.isArray(hand?.landmarks) && hand.landmarks.length === 21 &&
+      hand.landmarks.every((p) => Number.isFinite(p?.[0]) && Number.isFinite(p?.[1]))
+    ) : [];
+    for (const { ghost } of this.eyes) {
+      ghost.hidden = !this.hands.length;
+      if (!ghost.hidden) drawHandGhost(ghost, this.hands);
+    }
   }
 
   _syncText() {

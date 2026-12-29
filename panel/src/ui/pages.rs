@@ -1,13 +1,13 @@
-//! The five pages.
+//! The six pages.
 
 use rune::{Color, El, TextEdit, col, el, icon, row, text};
 use rune_kit::TextInput;
 
 use super::parts::{
-    CONTROL, Range, Tone, button, card, choice, fact, folded, icon_button, notice, section, slider, toggle,
+    CONTROL, Range, Tone, button, card, choice, fact, folded, icon_button, notice, section, slider, toggle, told,
 };
 use super::{icons, scenery};
-use crate::model::{Pose, Profile, Sensitivity, Style, color_name, is_on};
+use crate::model::{Mode, Pose, Profile, Sensitivity, Style, color_name, is_on};
 use crate::state::State;
 use crate::theme::{BODY, GLIDE, LABEL, Look, NOTE, STRONG, digits};
 
@@ -20,20 +20,32 @@ pub fn glasses(s: &State) -> Vec<El> {
     let unknown = Default::default();
     let g = s.glasses.as_ref().filter(|g| g.connected).unwrap_or(&unknown);
     let reach = s.in_reach();
+    let can = s.can();
+    let badge = s.live.as_ref().filter(|l| l.connected).and_then(|l| l.device.as_ref()?.badge());
 
-    let first = if !s.plugged_in() {
+    let first = if !s.plugged_in() && s.has_glasses() {
+        let kind = badge.map(|b| format!("{b}. ")).unwrap_or_default();
+        notice(
+            l,
+            "unread",
+            &icons::GLASSES,
+            &format!("{} connected", super::product(s)),
+            &format!("{kind}Their settings can't be read now. Head tracking works without."),
+            None,
+        )
+    } else if !s.plugged_in() {
         notice(
             l,
             "unplugged",
             &icons::PLUG,
             "The glasses aren't connected",
-            "Plug them in to change what is on this page. Profiles and automation can be edited without them.",
+            "Plug them in to change what is on this page. Hands, profiles and automation work without them.",
             None,
         )
     } else {
         let d = s.display.as_ref().filter(|d| d.connected);
         let resolution = d.map(|d| format!("{} × {}  ·  {} Hz", d.width, d.height, d.refresh));
-        scenery::view_through(l, g, resolution)
+        scenery::view_through(l, g, resolution, badge)
     };
     let locked = (s.plugged_in() && !s.control_allowed()).then(|| {
         let allow =
@@ -65,20 +77,27 @@ pub fn glasses(s: &State) -> Vec<El> {
         enabled: reach,
     };
     let lenses = owned(&[("clear", "Clear"), ("shade", "Shade"), ("theater", "Theater")]);
-    let picture = section(
-        l,
+    // What these glasses can't do isn't there. A section with nothing left in it isn't either.
+    let filled = |key: &str, title: &str, rows: Vec<Option<El>>| {
+        let rows: Vec<El> = rows.into_iter().flatten().collect();
+        (!rows.is_empty()).then(|| section(l, key, title, rows))
+    };
+    let picture = filled(
         "picture",
         "Picture",
-        [
-            slider(l, "brightness", "Brightness", brightness, |s, v, _| s.set_brightness(v.round() as u32)),
-            slider(l, "color", "Color", color, |s, v, _| s.set_color_temp(v.round() as u32)),
-            choice(l, "lenses", "Lenses", "", &lenses, g.dimmer.as_ref(), reach, |s, v| s.set_dimmer(v)),
+        vec![
+            can.brightness.then(|| {
+                slider(l, "brightness", "Brightness", brightness, |s, v, _| s.set_brightness(v.round() as u32))
+            }),
+            can.color_temp.then(|| slider(l, "color", "Color", color, |s, v, _| s.set_color_temp(v.round() as u32))),
+            can.dimmer
+                .then(|| choice(l, "lenses", "Lenses", "", &lenses, g.dimmer.as_ref(), reach, |s, v| s.set_dimmer(v))),
         ],
     );
 
     let modes = [(false, "2D"), (true, "3D side by side")];
     let mut hung = Vec::new();
-    if let (Some(size), Some(away)) = (g.screen_size_pct, g.screen_distance_m) {
+    if let (true, Some(size), Some(away)) = (can.screen_size_distance, g.screen_size_pct, g.screen_distance_m) {
         let inches = g.screen_diagonal_in.map(|i| format!(" · {i}\u{2033}")).unwrap_or_default();
         let size = Range {
             value: Some(size as f32),
@@ -101,11 +120,9 @@ pub fn glasses(s: &State) -> Vec<El> {
             s.set_screen_distance((v as f64 * 10.0).round() / 10.0, done)
         }));
     }
-    let screen = section(
-        l,
-        "screen",
-        "Screen",
-        hung.into_iter().chain([
+    let mut rows: Vec<Option<El>> = hung.into_iter().map(Some).collect();
+    rows.extend([
+        can.ultrawide.then(|| {
             toggle(
                 l,
                 "ultrawide",
@@ -114,7 +131,9 @@ pub fn glasses(s: &State) -> Vec<El> {
                 g.ultrawide,
                 reach,
                 State::set_ultrawide,
-            ),
+            )
+        }),
+        can.stabilizer.then(|| {
             toggle(
                 l,
                 "stabilizer",
@@ -123,36 +142,212 @@ pub fn glasses(s: &State) -> Vec<El> {
                 g.stabilizer,
                 reach,
                 State::set_stabilizer,
-            ),
-            choice(l, "input", "Input", "", &modes, g.mode_3d.as_ref(), reach, |s, v| s.set_3d(*v)),
-        ]),
-    );
+            )
+        }),
+        can.mode_3d.then(|| choice(l, "input", "Input", "", &modes, g.mode_3d.as_ref(), reach, |s, v| s.set_3d(*v))),
+    ]);
+    let screen = filled("screen", "Screen", rows);
 
     let times =
         owned(&[("30s", "30 s"), ("5m", "5 m"), ("10m", "10 m"), ("20m", "20 m"), ("1h", "1 h"), ("never", "Never")]);
-    let power = section(
-        l,
+    let power = filled(
         "power",
         "Power",
-        [
-            choice(l, "off-after", "Turn off after", "", &times, g.auto_shutdown.as_ref(), reach, |s, v| {
-                s.set_auto_shutdown(v)
+        vec![
+            can.auto_shutdown.then(|| {
+                choice(l, "off-after", "Turn off after", "", &times, g.auto_shutdown.as_ref(), reach, |s, v| {
+                    s.set_auto_shutdown(v)
+                })
             }),
-            toggle(
-                l,
-                "sleep",
-                "Sleep when taken off",
-                "Uses the glasses' own proximity sensor",
-                g.proximity_sleep,
-                reach,
-                State::set_proximity_sleep,
-            ),
+            can.proximity_sleep.then(|| {
+                toggle(
+                    l,
+                    "sleep",
+                    "Sleep when taken off",
+                    "Uses the glasses' own proximity sensor",
+                    g.proximity_sleep,
+                    reach,
+                    State::set_proximity_sleep,
+                )
+            }),
         ],
     );
+    let less = (can != Default::default()).then(|| {
+        text(format!("Only what Holos can change on the {} is shown.", super::product(s)))
+            .key("less")
+            .font(NOTE)
+            .color(l.muted)
+            .px(12.0)
+            .wrap()
+    });
     let mut page = vec![first];
     page.extend(locked);
-    page.extend([picture, screen, power]);
+    page.extend([picture, screen, power, less].into_iter().flatten());
     page
+}
+
+/// The hands, with or without glasses.
+pub fn hands(s: &State) -> Vec<El> {
+    let l = &s.look;
+    let live = s.hands();
+    // Without the daemon there is no camera, whatever is saved.
+    let on = s.camera_on() == Some(true) && s.live.is_some();
+    let mode = s.hands_mode();
+    let known = s.flag("hands.enabled").is_some() || live.is_some();
+    let guard = s.number("hands.keyboard_guard_y").map(|y| y as f32);
+
+    let mut page = Vec::new();
+    if s.live.is_none() {
+        page.push(daemon_missing(l));
+    } else if s.config.is_some() && !known {
+        let title = "The daemon that runs doesn't know about hands yet";
+        let note = "Start the new one with: systemctl --user restart holosd";
+        page.push(notice(l, "old-daemon", &icons::WARNING, title, note, None));
+    }
+    if let Some(why) = live.filter(|_| on).and_then(|h| h.error.as_deref()) {
+        page.push(notice(l, "error", &icons::WARNING, "Hand tracking isn't running", why, None));
+    }
+    let line = guard.filter(|y| mode == Some(Mode::Desktop) && *y < 1.0);
+    page.push(scenery::hands_view(l, on, live, line));
+
+    let modes = Mode::ALL.map(|m| (m, m.name()));
+    let mode_note = mode.map_or("", Mode::note);
+    let promise = "Off until you turn it on. Turning it off stops the camera at once. After a restart it is as you left \
+                   it. Pictures are only looked at on this computer, and never kept.";
+    page.push(section(
+        l,
+        "camera",
+        "Camera",
+        [
+            toggle(l, "tracking", "Camera hand tracking", promise, s.camera_on(), true, State::set_camera),
+            choice(l, "mode", "Hands are for", mode_note, &modes, mode.as_ref(), known, |s, m| s.set_hands_mode(*m)),
+            models(s),
+            told(l, "source", "Camera in use", &source(s, on), None),
+        ],
+    ));
+    page.push(tuning(s, guard));
+    page.push(gestures(s));
+    page
+}
+
+fn daemon_missing(l: &Look) -> El {
+    let note = "Start it with: systemctl --user start holosd";
+    notice(l, "no-daemon", &icons::WARNING, "Holos isn't running", note, None)
+}
+
+fn models(s: &State) -> El {
+    let l = &s.look;
+    let ready = s.hands().map(|h| h.models_ready);
+    let note = match ready {
+        Some(true) => "Installed · MediaPipe ONNX",
+        Some(false) => "Not installed",
+        None => "Not known while the daemon doesn't say",
+    };
+    let fetch = (ready == Some(false)).then(|| {
+        let name = if s.downloading { "Downloading…" } else { "Download Models (~8 MB)" };
+        button(l, "download", name, Some(&icons::DOWNLOAD), Tone::Main, !s.downloading, |s, _| s.fetch_models())
+    });
+    told(l, "models", "Hand models", note, fetch)
+}
+
+/// Which camera it is, as far as the daemon says.
+fn source(s: &State, on: bool) -> String {
+    let saved = s.config.as_ref().and_then(|c| c.text("hands.camera_device")).unwrap_or("auto");
+    let wanted = if saved == "auto" { "first one found (auto)" } else { saved };
+    match s.hands().filter(|_| on).map(|h| h.source.as_str()) {
+        None | Some("" | "none") => format!("None now. When it is on: {wanted}"),
+        Some("webcam") => format!("Webcam, {wanted}"),
+        Some("external" | "injected") => "None. Another program sends the hands.".into(),
+        Some(device) => device.into(),
+    }
+}
+
+fn tuning(s: &State, guard: Option<f32>) -> El {
+    let l = &s.look;
+    let dials = owned(&[("auto", "Auto"), ("volume", "Volume"), ("brightness", "Brightness"), ("none", "Off")]);
+    let dial = s.config.as_ref().and_then(|c| c.text("hands.desktop_bindings.wrist_dial")).map(str::to_owned);
+    let dial_note = "What a pinch and a twist turns. Auto is brightness with glasses, volume without.";
+    let rates = [(15.0, "15 Hz"), (25.0, "25 Hz"), (30.0, "30 Hz")];
+    let rate = s.number("hands.target_fps");
+    let rate_note = "Lower is easier on the battery; applies immediately.";
+    let pinch = s.number("hands.pinch_engage_ratio").map(|v| v as f32);
+    let ignored = |y: f32| match ((1.0 - y) * 100.0).round() as i32 {
+        0 => "Off".to_owned(),
+        share => format!("Bottom {share}%"),
+    };
+    let guard = Range {
+        value: guard,
+        min: 0.65,
+        max: 1.0,
+        step: 0.01,
+        shown: guard.map(ignored).unwrap_or_default(),
+        enabled: true,
+    };
+    let pinch = Range {
+        value: pinch,
+        min: 0.30,
+        max: 0.65,
+        step: 0.01,
+        shown: pinch.map(|v| format!("{v:.2}")).unwrap_or_default(),
+        enabled: true,
+    };
+    section(
+        l,
+        "tuning",
+        "Tuning",
+        [
+            choice(l, "dial", "Wrist dial", dial_note, &dials, dial.as_ref(), dial.is_some(), |s, v| {
+                s.set_text("hands.desktop_bindings.wrist_dial", v)
+            }),
+            slider(l, "guard-zone", "Keyboard guard", guard, |s, v, done| s.set_guard(v, done)),
+            slider(l, "pinch", "Pinch sensitivity", pinch, |s, v, done| s.set_pinch(v, done)),
+            choice(l, "fps", "Target rate", rate_note, &rates, rate.as_ref(), rate.is_some(), |s, v| {
+                s.set_number("hands.target_fps", *v)
+            }),
+        ],
+    )
+}
+
+/// What the hands do on the desktop, as it is set up now.
+fn gestures(s: &State) -> El {
+    let l = &s.look;
+    // The commands the daemon comes with, by what they do. Others are shown as they are.
+    let does = |gesture: &str, usual: &[&str], meaning: &str| {
+        let words = s.config.as_ref().and_then(|c| c.words(&format!("hands.desktop_bindings.{gesture}")));
+        match words {
+            None => "–".to_owned(),
+            Some(w) if w.is_empty() => "Nothing".into(),
+            Some(w) if w == usual => meaning.into(),
+            Some(w) => w.join(" "),
+        }
+    };
+    let workspace = |to| ["hyprctl", "dispatch", "workspace", to];
+    let dial = match s.config.as_ref().and_then(|c| c.text("hands.desktop_bindings.wrist_dial")) {
+        None => "–",
+        Some("none") => "Nothing",
+        // Without glasses the daemon turns the volume, whatever is chosen.
+        Some("auto" | "brightness") if s.has_glasses() => "Glasses brightness",
+        Some(_) => "Volume",
+    };
+    let mut rows = vec![
+        fact(l, "Pinch + Swipe Left", does("swipe_left", &workspace("r-1"), "Previous workspace")),
+        fact(l, "Pinch + Swipe Right", does("swipe_right", &workspace("r+1"), "Next workspace")),
+        fact(l, "Pinch + Swipe Up", does("swipe_up", &["hyprctl", "dispatch", "togglespecialworkspace"], "Scratchpad")),
+        fact(l, "Pinch + Twist Wrist", dial),
+        fact(l, "Open Palm Hold", does("open_palm_hold", &["playerctl", "play-pause"], "Play / Pause media")),
+    ];
+    // These do nothing unless someone set them up.
+    for (gesture, name) in [("swipe_down", "Pinch + Swipe Down"), ("point_dwell", "Point and Wait")] {
+        let what = does(gesture, &[], "");
+        if !matches!(what.as_str(), "–" | "Nothing") {
+            rows.push(fact(l, name, what));
+        }
+    }
+    let title = match s.hands_mode() {
+        Some(Mode::Desktop) | None => "Gestures",
+        Some(_) => "Gestures in Desktop mode",
+    };
+    section(l, "gestures", title, rows)
 }
 
 pub fn desktop(s: &State) -> Vec<El> {
@@ -562,12 +757,11 @@ pub fn sensors(s: &State, width: f32) -> Vec<El> {
     let live = s.live.clone().unwrap_or_default();
     let pose = live.pose.as_ref().filter(|_| live.connected);
     if !live.connected && !s.plugged_in() {
-        let (picture, title, note) = if s.live.is_some() {
-            (&icons::PLUG, "The glasses aren't connected", "Plug them in to see how they move and how they are doing.")
-        } else {
-            (&icons::WARNING, "xreal-sense isn't running", "Start it with: systemctl --user start xreal-sense")
-        };
-        return vec![notice(l, "unplugged", picture, title, note, None)];
+        if s.live.is_none() {
+            return vec![daemon_missing(l)];
+        }
+        let note = "Plug them in to see how they move and how they are doing.";
+        return vec![notice(l, "unplugged", &icons::PLUG, "The glasses aren't connected", note, None)];
     }
 
     let buttons = row()
@@ -705,11 +899,13 @@ fn facts(s: &State) -> (Vec<El>, Vec<El>) {
         Some(v) => format!("{a}, {v:.0}%"),
         None => a,
     });
+    let badge = d.badge();
+    let hid = d.transport.as_deref() == Some("usb_hid");
     let link = d.interface.map(|i| match &d.peer {
         Some(p) => format!("{i}, {p}"),
         None => i,
     });
-    let readings = vec![
+    let mut readings = vec![
         fact(l, "Gyro", format!("{:.4} rad/s", m.gyro_rms)),
         fact(l, "Gyro, unfiltered", format!("{:.4} rad/s", m.raw_gyro_rms)),
         fact(l, "Acceleration", format!("{:.3} m/s²", m.accel_std)),
@@ -718,10 +914,14 @@ fn facts(s: &State) -> (Vec<El>, Vec<El>) {
         fact(l, "Sensor rate", told(d.imu_hz.map(|v| format!("{v:.0} Hz")))),
         fact(l, "Sensor", degrees(live.pose.as_ref().and_then(|p| p.temperature_c))),
         fact(l, "Calibration", told(calibrated)),
-        fact(l, "X1 chip", degrees(g.chip_temp_c)),
     ];
-    let device = vec![
-        fact(l, "Model", super::product(s)),
+    // Glasses on USB HID have another one, which tells nothing.
+    if !hid {
+        readings.push(fact(l, "X1 chip", degrees(g.chip_temp_c)));
+    }
+    let mut device = vec![fact(l, "Model", super::product(s))];
+    device.extend(badge.map(|b| fact(l, "Driver", b)));
+    device.extend([
         fact(l, "Serial", told(g.serial_id)),
         fact(l, "Hardware", told(g.hw_version)),
         fact(l, "Firmware", told(g.sw_version)),
@@ -730,6 +930,6 @@ fn facts(s: &State) -> (Vec<El>, Vec<El>) {
         fact(l, "Sound", told(sound)),
         fact(l, "Link", told(link)),
         fact(l, "Worn", format!("{:.0}% sure, by {}", live.worn.confidence * 100.0, live.worn.source)),
-    ];
+    ]);
     (readings, device)
 }

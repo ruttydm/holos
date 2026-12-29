@@ -142,6 +142,7 @@ test("2D desktop zero-flash lifecycle pre-warms on HOLOFACT-HOLD, never wakes MB
 
   try {
     const lc = new DisplayLifecycle({
+      searchPath: tmpDir, // Exercise legacy fallback even on hosts with Holos installed.
       runCmd: mockRun,
       sleep: async () => {},
       stateFile,
@@ -251,6 +252,7 @@ test("Gate 3 hypr-xreal-sbs active skips mode-3d completely and un-mirrors/re-mi
 
   try {
     const lc = new DisplayLifecycle({
+      searchPath: tmpDir, // Exercise legacy fallback even on hosts with Holos installed.
       runCmd: mockRun,
       sleep: async () => {},
       stateFile,
@@ -277,6 +279,7 @@ test("Gate 3 hypr-xreal-sbs active skips mode-3d completely and un-mirrors/re-mi
 
     // Also test --tile on Gate 3
     const lcTile = new DisplayLifecycle({
+      searchPath: tmpDir, // Exercise legacy fallback even on hosts with Holos installed.
       runCmd: mockRun,
       sleep: async () => {},
       stateFile,
@@ -338,6 +341,7 @@ test("stale crash recovery restores 2D mode and removes leftover HOLOFACT-HOLD",
 
   try {
     const lc = new DisplayLifecycle({
+      searchPath: tmpDir, // Exercise legacy fallback even on hosts with Holos installed.
       runCmd: mockRun,
       sleep: async () => {},
       stateFile,

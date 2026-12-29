@@ -1,12 +1,13 @@
-//! Everything outside this process: the `xreal-sense` and `xreal` commands, the daemon's socket
+//! Everything outside this process: the `holos` and `holos-display` commands, the daemon's socket
 //! and the Omarchy theme. All of it runs on threads of its own and reports back through the
 //! window's [`AppHandle`], so that the interface never waits.
 //!
 //! The panel changes nothing by itself. What the glasses accept is decided by the allowlist in
-//! `xreal-sense`.
+//! `holos`.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -23,6 +24,34 @@ use crate::model::{Config, Display, Glasses, Live, Profiles};
 use crate::state::State;
 use crate::theme::Palette;
 
+/// The daemon's command, and the one for the screens.
+pub const HOLOS: &str = "holos";
+pub const DISPLAY: &str = "holos-display";
+
+/// What they were called before Holos.
+fn old_name(program: &str) -> Option<&'static str> {
+    match program {
+        HOLOS => Some("xreal-sense"),
+        DISPLAY => Some("xreal"),
+        _ => None,
+    }
+}
+
+/// Runs `program`, or what it was called before if it isn't installed under its own name.
+fn by_either_name<T>(program: &str, run: impl Fn(&str) -> std::io::Result<T>) -> std::io::Result<T> {
+    match run(program) {
+        Err(missing) if missing.kind() == ErrorKind::NotFound => {
+            // If that isn't there either, the new name is the one to complain about.
+            old_name(program).and_then(|old| run(old).ok()).ok_or(missing)
+        }
+        done => done,
+    }
+}
+
+fn output<S: AsRef<std::ffi::OsStr>>(program: &str, args: &[S]) -> std::io::Result<std::process::Output> {
+    by_either_name(program, |name| std::process::Command::new(name).args(args).stdin(Stdio::null()).output())
+}
+
 /// Where a part of the state comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -37,14 +66,14 @@ impl Source {
 
     fn read(self) -> Option<Answer> {
         fn json<T: serde::de::DeserializeOwned>(program: &str, args: &[&str]) -> Option<T> {
-            let out = std::process::Command::new(program).args(args).stdin(Stdio::null()).output().ok()?;
+            let out = output(program, args).ok()?;
             out.status.success().then(|| serde_json::from_slice(&out.stdout).ok()).flatten()
         }
         Some(match self {
-            Self::Glasses => Answer::Glasses(json("xreal-sense", &["glasses", "status"])?),
-            Self::Display => Answer::Display(json("xreal", &["status"])?),
-            Self::Config => Answer::Config(Config(json("xreal-sense", &["config", "get", "--json"])?)),
-            Self::Profiles => Answer::Profiles(json("xreal-sense", &["profile", "list", "--json"])?),
+            Self::Glasses => Answer::Glasses(json(HOLOS, &["glasses", "status"])?),
+            Self::Display => Answer::Display(json(DISPLAY, &["status"])?),
+            Self::Config => Answer::Config(Config(json(HOLOS, &["config", "get", "--json"])?)),
+            Self::Profiles => Answer::Profiles(json(HOLOS, &["profile", "list", "--json"])?),
         })
     }
 }
@@ -56,7 +85,7 @@ pub enum Answer {
     Profiles(Profiles),
 }
 
-/// One run of `xreal-sense` or `xreal`.
+/// One run of `holos` or `holos-display`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Command {
     pub program: &'static str,
@@ -70,6 +99,8 @@ pub struct Command {
     pub reads: &'static [Source],
     /// How long the glasses take to get there. What they report before that is on its way.
     pub settles: Duration,
+    /// It takes long and has nothing to do with the other changes, so they don't wait for it.
+    pub aside: bool,
 }
 
 impl Command {
@@ -81,6 +112,7 @@ impl Command {
             done: None,
             reads,
             settles: Duration::ZERO,
+            aside: false,
         }
     }
     /// The last argument is the setting's new value.
@@ -96,6 +128,10 @@ impl Command {
         self.settles = after;
         self
     }
+    pub fn aside(mut self) -> Self {
+        self.aside = true;
+        self
+    }
     pub fn replugs(&self) -> bool {
         self.settles == REPLUG
     }
@@ -108,17 +144,15 @@ impl Command {
     }
 
     fn run(&self) -> Result<(), String> {
-        let out = std::process::Command::new(self.program)
-            .args(&self.args)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("Couldn't run {}: {e}", self.program))?;
+        let out = output(self.program, &self.args).map_err(|e| format!("Couldn't run {}: {e}", self.program))?;
         if out.status.success() {
             return Ok(());
         }
         let said = String::from_utf8_lossy(&out.stderr);
-        let first = said.lines().map(str::trim).find(|l| !l.is_empty());
-        Err(first.map_or_else(|| format!("{} {} failed", self.program, self.args.join(" ")), str::to_owned))
+        let mut lines = said.lines().map(str::trim).filter(|l| !l.is_empty());
+        // What takes long tells how far it is first, and what went wrong last.
+        let why = if self.aside { lines.next_back() } else { lines.next() };
+        Err(why.map_or_else(|| format!("{} {} failed", self.program, self.args.join(" ")), str::to_owned))
     }
 }
 
@@ -206,6 +240,14 @@ impl System {
 
     /// Runs it after what waits already. `false` if it takes the place of the change before it.
     pub fn run(&self, command: Command) -> bool {
+        if command.aside {
+            let handle = self.0.handle.clone();
+            spawn("aside", move || {
+                let result = command.run();
+                handle.update_if(move |state, tx| state.models_came(result, tx));
+            });
+            return true;
+        }
         let reads = command.reads;
         for source in reads {
             self.0.fresh.asked[*source as usize].fetch_add(1, Ordering::SeqCst);
@@ -270,7 +312,7 @@ impl System {
             self.finish(&now);
             let done = command.done.clone();
             self.0.handle.update_if(move |state, tx| match (result, done) {
-                (Err(why), _) => state.say(why, true, tx),
+                (Err(why), _) => state.failed(why, tx),
                 (Ok(()), Some(text)) => state.say(text, false, tx),
                 (Ok(()), None) => false,
             });
@@ -302,7 +344,8 @@ impl System {
 
     fn serve_socket(&self) {
         loop {
-            if let Ok(socket) = UnixStream::connect(socket_path()) {
+            // One that nobody listens on any more is no reason not to try the other.
+            if let Some(socket) = socket_paths().iter().find_map(|path| UnixStream::connect(path).ok()) {
                 self.listen(socket);
                 *self.0.socket.lock().unwrap() = None;
                 self.0.handle.update_if(|state, _| state.hear(None));
@@ -335,7 +378,14 @@ impl System {
                 }
                 Ok(Line::Event { event }) => match event.as_str() {
                     "connected" | "disconnected" => self.read(&Source::ALL),
-                    "config_reloaded" => self.read(&[Source::Config]),
+                    "config_reloaded" | "hands_state_changed" => {
+                        self.read(&[Source::Config]);
+                        // States over the asked rate are dropped, and when the camera stops there
+                        // is no later one. This gets the one that counts.
+                        if let Some(socket) = self.0.socket.lock().unwrap().as_mut() {
+                            writeln!(socket, r#"{{"cmd":"status"}}"#).ok();
+                        }
+                    }
                     _ => {}
                 },
                 _ => {}
@@ -364,7 +414,7 @@ impl System {
     }
 }
 
-/// Reports a second while nothing on screen moves with the head, and while it does.
+/// Reports a second while nothing on screen moves with the head or a hand, and while it does.
 pub const QUIET_HZ: u32 = 2;
 pub const MOVING_HZ: u32 = 15;
 pub const HIDDEN_HZ: u32 = 1;
@@ -384,15 +434,18 @@ fn subscribe(socket: &mut UnixStream, hz: u32) -> std::io::Result<()> {
     writeln!(socket, r#"{{"cmd":"subscribe","rate_hz":{hz},"events_only":false}}"#)
 }
 
-fn socket_path() -> PathBuf {
-    match std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
-        Some(dir) => PathBuf::from(dir).join("xreal-sense.sock"),
-        None => {
-            use std::os::unix::fs::MetadataExt;
-            let uid = std::fs::metadata("/proc/self").map_or(0, |m| m.uid());
-            PathBuf::from(format!("/tmp/xreal-sense-{uid}.sock"))
-        }
-    }
+fn socket_paths() -> [PathBuf; 2] {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata("/proc/self").map_or(0, |m| m.uid());
+    sockets(std::env::var_os("XDG_RUNTIME_DIR"), uid)
+}
+
+/// Where the daemon listens, and where it did before it was called Holos.
+fn sockets(runtime_dir: Option<OsString>, uid: u32) -> [PathBuf; 2] {
+    ["holos", "xreal-sense"].map(|name| match runtime_dir.as_ref().filter(|d| !d.is_empty()) {
+        Some(dir) => PathBuf::from(dir).join(format!("{name}.sock")),
+        None => PathBuf::from(format!("/tmp/{name}-{uid}.sock")),
+    })
 }
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
@@ -439,16 +492,50 @@ mod tests {
 
     #[test]
     fn only_changes_to_one_setting_replace_each_other() {
-        let set = |what, value| Command::new("xreal-sense", &["glasses", "set", what, value], &[]).sets();
+        let set = |what, value| Command::new(HOLOS, &["glasses", "set", what, value], &[]).sets();
         assert!(set("brightness", "3").same_setting(&set("brightness", "4")));
         assert!(!set("brightness", "3").same_setting(&set("dimmer", "clear")));
-        let toggle = Command::new("xreal", &["laptop", "toggle"], &[]);
+        let toggle = Command::new(DISPLAY, &["laptop", "toggle"], &[]);
         assert!(!toggle.same_setting(&toggle), "two toggles are not one");
     }
 
     #[test]
+    fn the_old_commands_stand_in_for_missing_new_ones() {
+        let installed = |names: &'static [&str]| {
+            move |name: &str| if names.contains(&name) { Ok(name.to_owned()) } else { Err(ErrorKind::NotFound.into()) }
+        };
+        let holos = |names| by_either_name(HOLOS, installed(names)).ok();
+        assert_eq!(holos(&["holos", "xreal-sense"]).as_deref(), Some("holos"));
+        assert_eq!(holos(&["xreal-sense"]).as_deref(), Some("xreal-sense"));
+        assert_eq!(holos(&[]), None);
+        assert_eq!(by_either_name(DISPLAY, installed(&["xreal"])).unwrap(), "xreal");
+        // One that is there but can't run is not missing.
+        let denied = by_either_name(HOLOS, |name| match name {
+            HOLOS => Err(std::io::Error::from(ErrorKind::PermissionDenied)),
+            _ => Ok(()),
+        });
+        assert_eq!(denied.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn the_new_socket_is_tried_first() {
+        let paths = |dir: Option<&str>| sockets(dir.map(Into::into), 1000).map(|p| p.display().to_string());
+        assert_eq!(paths(Some("/run/user/1000")), ["/run/user/1000/holos.sock", "/run/user/1000/xreal-sense.sock"]);
+        assert_eq!(paths(None), ["/tmp/holos-1000.sock", "/tmp/xreal-sense-1000.sock"]);
+        assert_eq!(paths(Some("")), paths(None));
+    }
+
+    #[test]
+    fn what_takes_long_says_last_what_went_wrong() {
+        let script = "echo 'downloading' >&2; echo 'no network' >&2; exit 1";
+        let command = Command::new("sh", &["-c", script], &[]);
+        assert_eq!(command.run(), Err("downloading".into()));
+        assert_eq!(command.aside().run(), Err("no network".into()));
+    }
+
+    #[test]
     fn a_waiting_change_gives_way_to_the_next_of_its_kind() {
-        let set = |what, value| Command::new("xreal-sense", &["glasses", "set", what, value], &[]).sets();
+        let set = |what, value| Command::new(HOLOS, &["glasses", "set", what, value], &[]).sets();
         let mut queue = Queue::default();
         assert!(queue.add(set("mode-3d", "on")));
         assert!(!queue.add(set("mode-3d", "off")), "it counts once");
@@ -469,6 +556,11 @@ mod tests {
         let unplugged = r#"{"v":1,"type":"state","ts_ms":1,"connected":false,"device":null,
             "worn":{"state":"unknown","worn":null,"confidence":0.0,"source":"none","since_ms":0,"motion":null},"pose":null}"#;
         assert!(matches!(serde_json::from_str(unplugged), Ok(Line::State(Live { connected: false, pose: None, .. }))));
+        let hands = r#"{"v":2,"type":"state","connected":false,"device":null,"worn":{"state":"unknown"},"pose":null,
+            "hands":{"enabled":true,"active":false,"mode":"spatial","source":"none","fps":0.0,"sleeping":false,
+                "models_ready":false,"error":"no camera","hands":[],"gesture":{"kind":"none"}}}"#;
+        let Ok(Line::State(live)) = serde_json::from_str(hands) else { panic!("a state") };
+        assert_eq!(live.hands.unwrap().error.as_deref(), Some("no camera"));
         let event = r#"{"v":1,"type":"event","event":"config_reloaded","ts_ms":1}"#;
         assert!(matches!(serde_json::from_str(event), Ok(Line::Event { event }) if event == "config_reloaded"));
         assert!(matches!(serde_json::from_str(r#"{"type":"ack","cmd":"recenter"}"#), Ok(Line::Other)));

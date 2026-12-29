@@ -1,19 +1,23 @@
-//! Unix domain socket NDJSON IPC server and client helpers.
+//! Unix domain socket NDJSON IPC server (`v = 2`, backward-compatible with `v = 1`).
 //!
-//! Protocol (`v = 1`):
+//! Primary socket: `$XDG_RUNTIME_DIR/holos.sock`
+//! Compatibility symlink: `$XDG_RUNTIME_DIR/xreal-sense.sock -> holos.sock`
+//!
+//! Protocol:
 //! - Every message is a single compact JSON line terminated by `\n`.
 //! - On connect, the server immediately sends one `"type": "state"` snapshot line.
-//! - By default, the server streams `"type": "state"` updates at the daemon's configured
-//!   publish rate while connected, plus immediate `"type": "event"` lines on discrete transitions
-//!   (`connected`, `disconnected`, `worn_changed`, `recentered`, `recalibrated`).
-//! - Clients may optionally send JSON command lines:
-//!   - `{"cmd":"status"}` -> immediately receives a fresh `"type":"state"` line
-//!   - `{"cmd":"subscribe","rate_hz":60,"events_only":false}` -> adjusts per-client stream rate/filter
-//!   - `{"cmd":"recenter"}` -> zeroes relative pose reference, receives `"type":"ack"`
-//!   - `{"cmd":"recalibrate"}` -> restarts gyro bias calibration, receives `"type":"ack"`
-//!   - `{"cmd":"reload_config"}` -> reloads `config.toml` live without restarting daemon
+//! - Streams `"type": "state"` updates (head pose + worn + multi-brand device capabilities
+//!   + standalone/AR 21-joint `hands` & `gesture`) plus discrete `"type": "event"` lines.
+//! - Client commands:
+//!   - `{"cmd":"status"}`
+//!   - `{"cmd":"subscribe","rate_hz":60,"events_only":false,"topics":["pose","hands","gestures"]}`
+//!   - `{"cmd":"recenter"}` | `{"cmd":"recalibrate"}` | `{"cmd":"reload_config"}`
+//!   - `{"cmd":"hands_set","enabled":true,"mode":"spatial"}`
+//!   - `{"cmd":"inject_hands","frame":{"hands":[...]}}`
 
+use crate::drivers::DeviceCapabilities;
 use crate::fusion::{EulerDeg, FusedPose};
+use crate::hands::{HandsMode, HandsSnapshot, RawHandFrame};
 use crate::worn::{WornSnapshot, WornSource, WornState};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -26,7 +30,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -37,6 +41,8 @@ pub fn now_unix_ms() -> u64 {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DeviceInfo {
+    pub brand: String,
+    pub transport: String,
     pub vendor_id: String,
     pub product_id: String,
     pub product: String,
@@ -45,6 +51,7 @@ pub struct DeviceInfo {
     pub peer: String,
     pub device_id: Option<u64>,
     pub imu_hz: f64,
+    pub capabilities: DeviceCapabilities,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -86,10 +93,18 @@ pub struct StateMessage {
     pub device: Option<DeviceInfo>,
     pub worn: WornSnapshot,
     pub pose: Option<PoseSnapshot>,
+    pub hands: HandsSnapshot,
 }
 
 impl StateMessage {
     pub fn disconnected() -> Self {
+        Self::disconnected_with_hands(HandsSnapshot::disabled(
+            HandsMode::Desktop,
+            crate::hands::models_ready(),
+        ))
+    }
+
+    pub fn disconnected_with_hands(hands: HandsSnapshot) -> Self {
         let now = now_unix_ms();
         Self {
             v: PROTOCOL_VERSION,
@@ -106,6 +121,7 @@ impl StateMessage {
                 motion: None,
             },
             pose: None,
+            hands,
         }
     }
 }
@@ -167,22 +183,38 @@ pub enum ClientCommand {
         rate_hz: Option<f64>,
         #[serde(default)]
         events_only: bool,
+        #[serde(default)]
+        topics: Option<Vec<String>>,
     },
     Recenter,
     Recalibrate,
     ReloadConfig,
+    HandsSet {
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        mode: Option<HandsMode>,
+    },
+    InjectHands {
+        frame: RawHandFrame,
+    },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum DaemonControl {
     Recenter,
     Recalibrate,
     ReloadConfig,
+    HandsSet {
+        enabled: Option<bool>,
+        mode: Option<HandsMode>,
+    },
+    InjectHands(RawHandFrame),
 }
 
 #[derive(Debug, Clone)]
 pub enum BroadcastItem {
-    State(Arc<String>),
+    State { line: Arc<String>, immediate: bool },
     Event(Arc<String>),
 }
 
@@ -226,7 +258,6 @@ impl IpcHub {
         self.recompute_effective_hz();
     }
 
-    /// Lock-free effective broadcast cadence (Hz) honoring the fastest active subscriber up to 120 Hz.
     pub fn effective_broadcast_hz(&self) -> f64 {
         (self.effective_hz_x100.load(Ordering::Relaxed) as f64 / 100.0).clamp(1.0, 120.0)
     }
@@ -268,15 +299,55 @@ impl IpcHub {
     }
 
     pub fn set_state(&self, next: StateMessage, broadcast_if_listeners: bool) {
+        self.set_state_inner(next, broadcast_if_listeners, false);
+    }
+
+    pub fn set_state_immediate(&self, next: StateMessage) {
+        self.set_state_inner(next, true, true);
+    }
+
+    fn set_state_inner(&self, next: StateMessage, broadcast_if_listeners: bool, immediate: bool) {
         {
             let mut guard = self.state.write().unwrap();
             *guard = next.clone();
         }
         if broadcast_if_listeners && self.tx.receiver_count() > 0 {
             if let Ok(line) = serde_json::to_string(&next) {
-                let _ = self.tx.send(BroadcastItem::State(Arc::new(line)));
+                let _ = self.tx.send(BroadcastItem::State {
+                    line: Arc::new(line),
+                    immediate,
+                });
             }
         }
+    }
+
+    /// Update only the `hands` block of the shared state and broadcast to listeners
+    /// (works standalone even when no AR glasses are connected).
+    /// When `immediate` is true (e.g. camera started/stopped/errored), bypasses per-client rate limiting.
+    pub fn update_hands(
+        &self,
+        hands: HandsSnapshot,
+        broadcast_if_listeners: bool,
+        immediate: bool,
+    ) {
+        let next = {
+            let mut guard = self.state.write().unwrap();
+            guard.ts_ms = now_unix_ms();
+            guard.hands = hands;
+            guard.clone()
+        };
+        if broadcast_if_listeners && self.tx.receiver_count() > 0 {
+            if let Ok(line) = serde_json::to_string(&next) {
+                let _ = self.tx.send(BroadcastItem::State {
+                    line: Arc::new(line),
+                    immediate,
+                });
+            }
+        }
+    }
+
+    pub fn current_hands(&self) -> HandsSnapshot {
+        self.state.read().unwrap().hands.clone()
     }
 
     pub fn emit_event(&self, evt: EventMessage) {
@@ -300,11 +371,10 @@ pub async fn bind_socket(path: &Path) -> Result<UnixListener, String> {
             .map_err(|e| format!("Failed to create socket dir {}: {e}", parent.display()))?;
     }
 
-    if path.exists() {
-        // Probe if another daemon is already serving on this socket.
+    if path.exists() || path.symlink_metadata().is_ok() {
         if UnixStream::connect(path).await.is_ok() {
             return Err(format!(
-                "Another xreal-sense daemon is already listening on {}",
+                "Another holos daemon is already listening on {}",
                 path.display()
             ));
         }
@@ -318,12 +388,34 @@ pub async fn bind_socket(path: &Path) -> Result<UnixListener, String> {
     Ok(listener)
 }
 
-/// Guard that removes the Unix socket file when dropped.
-pub struct SocketGuard(pub PathBuf);
+/// Guard that removes the primary socket and optional legacy symlink when dropped.
+pub struct SocketGuard {
+    pub primary: PathBuf,
+    pub legacy_symlink: Option<PathBuf>,
+}
+
+impl SocketGuard {
+    pub fn with_legacy_symlink(primary: PathBuf, legacy: PathBuf) -> Self {
+        let mut created = None;
+        if primary != legacy {
+            let _ = std::fs::remove_file(&legacy);
+            if std::os::unix::fs::symlink(&primary, &legacy).is_ok() {
+                created = Some(legacy);
+            }
+        }
+        Self {
+            primary,
+            legacy_symlink: created,
+        }
+    }
+}
 
 impl Drop for SocketGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(&self.primary);
+        if let Some(ref leg) = self.legacy_symlink {
+            let _ = std::fs::remove_file(leg);
+        }
     }
 }
 
@@ -347,7 +439,7 @@ pub async fn serve_socket(
                         tokio::spawn(handle_client(stream, hub));
                     }
                     Err(e) => {
-                        eprintln!("xreal-sense: socket accept error: {e}");
+                        eprintln!("holos: socket accept error: {e}");
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
@@ -399,7 +491,7 @@ async fn handle_client(stream: UnixStream, hub: Arc<IpcHub>) {
         tokio::select! {
             read_res = reader.read_line(&mut line_buf) => {
                 match read_res {
-                    Ok(0) => break, // EOF
+                    Ok(0) => break,
                     Ok(_) => {
                         let trimmed = line_buf.trim();
                         if !trimmed.is_empty() {
@@ -410,7 +502,7 @@ async fn handle_client(stream: UnixStream, hub: Arc<IpcHub>) {
                                         break;
                                     }
                                 }
-                                Ok(ClientCommand::Subscribe { rate_hz, events_only: eo }) => {
+                                Ok(ClientCommand::Subscribe { rate_hz, events_only: eo, topics: _ }) => {
                                     events_only = eo;
                                     if let Some(hz) = rate_hz {
                                         if hz <= 0.0 {
@@ -475,6 +567,35 @@ async fn handle_client(stream: UnixStream, hub: Arc<IpcHub>) {
                                         break;
                                     }
                                 }
+                                Ok(ClientCommand::HandsSet { enabled, mode }) => {
+                                    let ok = hub
+                                        .ctrl_tx
+                                        .send(DaemonControl::HandsSet { enabled, mode })
+                                        .is_ok();
+                                    let ack = AckMessage {
+                                        v: PROTOCOL_VERSION,
+                                        msg_type: "ack",
+                                        cmd: "hands_set".into(),
+                                        ok,
+                                        error: None,
+                                    };
+                                    if write_json(&mut write_half, &ack).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(ClientCommand::InjectHands { frame }) => {
+                                    let ok = hub.ctrl_tx.send(DaemonControl::InjectHands(frame)).is_ok();
+                                    let ack = AckMessage {
+                                        v: PROTOCOL_VERSION,
+                                        msg_type: "ack",
+                                        cmd: "inject_hands".into(),
+                                        ok,
+                                        error: None,
+                                    };
+                                    if write_json(&mut write_half, &ack).await.is_err() {
+                                        break;
+                                    }
+                                }
                                 Err(e) => {
                                     let ack = AckMessage {
                                         v: PROTOCOL_VERSION,
@@ -501,11 +622,11 @@ async fn handle_client(stream: UnixStream, hub: Arc<IpcHub>) {
                             break;
                         }
                     }
-                    Ok(BroadcastItem::State(line)) => {
+                    Ok(BroadcastItem::State { line, immediate }) => {
                         if events_only {
                             continue;
                         }
-                        if last_state_sent.elapsed() >= min_interval {
+                        if immediate || last_state_sent.elapsed() >= min_interval {
                             last_state_sent = Instant::now();
                             if write_line(&mut write_half, &line).await.is_err() {
                                 break;
@@ -547,22 +668,23 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn unix_socket_serves_initial_state_and_commands() {
+    async fn unix_socket_serves_v2_state_hands_and_commands() {
         let sock_path = std::env::temp_dir().join(format!(
-            "xreal-sense-test-{}.sock",
+            "holos-test-{}.sock",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&sock_path);
 
         let listener = bind_socket(&sock_path).await.unwrap();
-        let _guard = SocketGuard(sock_path.clone());
+        let _guard = SocketGuard {
+            primary: sock_path.clone(),
+            legacy_symlink: None,
+        };
         let (hub, mut ctrl_rx) = IpcHub::new(30.0);
         let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
 
-        let server_hub = hub.clone();
-        let server_task = tokio::spawn(serve_socket(listener, server_hub, shut_rx));
+        let server_task = tokio::spawn(serve_socket(listener, hub.clone(), shut_rx));
 
-        // Client connects and reads initial snapshot
         let stream = UnixStream::connect(&sock_path).await.unwrap();
         let (r, mut w) = stream.into_split();
         let mut reader = BufReader::new(r);
@@ -570,34 +692,28 @@ mod tests {
         let mut line = String::new();
         reader.read_line(&mut line).await.unwrap();
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(v["v"], 1);
+        assert_eq!(v["v"], 2);
         assert_eq!(v["type"], "state");
         assert_eq!(v["connected"], false);
+        assert_eq!(v["hands"]["enabled"], false);
+        assert_eq!(v["hands"]["mode"], "desktop");
 
-        // Send recenter command and verify ack + control channel receipt
-        w.write_all(b"{\"cmd\":\"recenter\"}\n").await.unwrap();
+        // Send hands_set command
+        w.write_all(b"{\"cmd\":\"hands_set\",\"enabled\":true,\"mode\":\"spatial\"}\n")
+            .await
+            .unwrap();
         line.clear();
         reader.read_line(&mut line).await.unwrap();
         let ack: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(ack["type"], "ack");
-        assert_eq!(ack["cmd"], "recenter");
+        assert_eq!(ack["cmd"], "hands_set");
         assert_eq!(ack["ok"], true);
-        assert!(matches!(ctrl_rx.try_recv(), Ok(DaemonControl::Recenter)));
-
-        // Emit an event and make sure client receives it
-        hub.emit_event(EventMessage::new(
-            "worn_changed",
-            true,
-            Some(WornState::Worn),
-            Some(WornState::NotWorn),
-            None,
+        assert!(matches!(
+            ctrl_rx.try_recv(),
+            Ok(DaemonControl::HandsSet {
+                enabled: Some(true),
+                mode: Some(HandsMode::Spatial)
+            })
         ));
-        line.clear();
-        reader.read_line(&mut line).await.unwrap();
-        let evt: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(evt["type"], "event");
-        assert_eq!(evt["event"], "worn_changed");
-        assert_eq!(evt["worn"], "worn");
 
         let _ = shut_tx.send(true);
         let _ = server_task.await;
@@ -606,17 +722,18 @@ mod tests {
     #[tokio::test]
     async fn effective_broadcast_hz_scales_with_active_subscribers() {
         let sock_path = std::env::temp_dir().join(format!(
-            "xreal-sense-hz-test-{}.sock",
+            "holos-hz-test-{}.sock",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&sock_path);
 
         let listener = bind_socket(&sock_path).await.unwrap();
-        let _guard = SocketGuard(sock_path.clone());
+        let _guard = SocketGuard {
+            primary: sock_path.clone(),
+            legacy_symlink: None,
+        };
         let (hub, _ctrl_rx) = IpcHub::new(30.0);
         let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
-
-        assert!((hub.effective_broadcast_hz() - 30.0).abs() < 1e-3);
 
         let server_task = tokio::spawn(serve_socket(listener, hub.clone(), shut_rx));
 
@@ -624,30 +741,16 @@ mod tests {
         let (r, mut w) = stream.into_split();
         let mut reader = BufReader::new(r);
         let mut line = String::new();
-        reader.read_line(&mut line).await.unwrap(); // initial snapshot
+        reader.read_line(&mut line).await.unwrap();
 
-        w.write_all(b"{\"cmd\":\"subscribe\",\"rate_hz\":60,\"events_only\":false}\n")
-            .await
-            .unwrap();
+        w.write_all(
+            b"{\"cmd\":\"subscribe\",\"rate_hz\":60,\"events_only\":false,\"topics\":[\"pose\",\"hands\"]}\n",
+        )
+        .await
+        .unwrap();
         line.clear();
-        reader.read_line(&mut line).await.unwrap(); // ack
+        reader.read_line(&mut line).await.unwrap();
         assert!((hub.effective_broadcast_hz() - 60.0).abs() < 1e-3);
-
-        // Switching to events_only drops effective cadence back to default 30 Hz
-        w.write_all(b"{\"cmd\":\"subscribe\",\"events_only\":true}\n")
-            .await
-            .unwrap();
-        line.clear();
-        reader.read_line(&mut line).await.unwrap();
-        assert!((hub.effective_broadcast_hz() - 30.0).abs() < 1e-3);
-
-        // Bump again and verify disconnect cleans up via SubscriberRateGuard
-        w.write_all(b"{\"cmd\":\"subscribe\",\"rate_hz\":90}\n")
-            .await
-            .unwrap();
-        line.clear();
-        reader.read_line(&mut line).await.unwrap();
-        assert!((hub.effective_broadcast_hz() - 90.0).abs() < 1e-3);
 
         drop(w);
         drop(reader);

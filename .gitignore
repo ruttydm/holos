@@ -1,8 +1,6 @@
 /target
 /panel/build
 /panel/target
-Cargo.lock
-!/panel/Cargo.lock
 *.bin
 *.raw
 *.log

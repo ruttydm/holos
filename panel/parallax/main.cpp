@@ -12,11 +12,11 @@
 
 int main(int argc, char *argv[]) {
     QGuiApplication app(argc, argv);
-    QGuiApplication::setApplicationName(QStringLiteral("xreal-parallax"));
-    QGuiApplication::setOrganizationName(QStringLiteral("xreal-sense"));
+    QGuiApplication::setApplicationName(QStringLiteral("holos-parallax"));
+    QGuiApplication::setOrganizationName(QStringLiteral("holos"));
 
     QCommandLineParser parser;
-    parser.setApplicationDescription(QStringLiteral("Head-tracked 3D parallax desktop layer for XREAL glasses"));
+    parser.setApplicationDescription(QStringLiteral("GPU head-tracked 3D parallax desktop layer for Holos AR glasses"));
     parser.addHelpOption();
     QCommandLineOption previewOpt(
         QStringLiteral("preview"),
@@ -29,7 +29,7 @@ int main(int argc, char *argv[]) {
     );
     QCommandLineOption stereoOpt(
         QStringLiteral("stereo-test"),
-        QStringLiteral("Launch interactive Full-SBS (3840x1080) binocular 3D verification overlay on XREAL")
+        QStringLiteral("Launch interactive Full-SBS (3840x1080) binocular 3D verification overlay on AR glasses")
     );
     QCommandLineOption timeoutOpt(
         QStringLiteral("timeout"),
@@ -64,7 +64,7 @@ int main(int argc, char *argv[]) {
     );
 
     engine.loadFromModule(
-        QStringLiteral("XrealParallax"),
+        QStringLiteral("HolosParallax"),
         stereoTest ? QStringLiteral("StereoTestView") : QStringLiteral("ParallaxView")
     );
     if (engine.rootObjects().isEmpty()) {
@@ -82,7 +82,7 @@ int main(int argc, char *argv[]) {
         return app.exec();
     }
 
-    // Configure strictly as a LayerShell surface ONLY on the XREAL monitor.
+    // Configure strictly as a LayerShell surface ONLY on the AR glasses monitor.
     auto *ls = LayerShellQt::Window::get(win);
     ls->setLayer(stereoTest ? LayerShellQt::Window::LayerOverlay : LayerShellQt::Window::LayerBottom);
     ls->setAnchors(LayerShellQt::Window::Anchors(
@@ -99,7 +99,7 @@ int main(int argc, char *argv[]) {
     );
     ls->setActivateOnShow(stereoTest);
     ls->setCloseOnDismissed(stereoTest);
-    ls->setScope(stereoTest ? QStringLiteral("xreal-stereo-test") : QStringLiteral("xreal-parallax"));
+    ls->setScope(stereoTest ? QStringLiteral("holos-stereo-test") : QStringLiteral("holos-parallax"));
 
     if (!stereoTest) {
         win->setFlag(Qt::WindowTransparentForInput, true);
@@ -133,7 +133,6 @@ int main(int argc, char *argv[]) {
         QTimer::singleShot(50, syncScreenBinding);
     });
 
-    // Initial bind attempt (plus a brief retry after hyprctl monitors resolves)
     syncScreenBinding();
     QTimer::singleShot(250, &app, syncScreenBinding);
 

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Holos
+GenericName=AR Glasses and Hand Tracking
+Comment=Change AR glasses, hand gestures, screens, profiles and automation
+Exec=holos-panel
+Icon=video-display
+Terminal=false
+Categories=Settings;HardwareSettings;System;
+Keywords=holos;hands;gestures;xreal;viture;rokid;rayneo;ar;glasses;
+StartupWMClass=holos-panel

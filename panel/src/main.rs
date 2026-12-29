@@ -1,4 +1,4 @@
-//! `xreal-panel`: the control panel for XREAL 1S glasses and `xreal-sense`.
+//! `holos-panel`: the control panel for Holos, its AR glasses and its hand tracking.
 
 #![forbid(unsafe_code)]
 
@@ -18,12 +18,12 @@ use rune::{App, AppSpec, Key, KeyEvent, Tx};
 use state::{Out, State, Tab};
 use system::{First, System};
 
-const HELP: &str = "Control panel for XREAL 1S glasses and xreal-sense
+const HELP: &str = "Control panel for Holos multi-brand AR glasses and hand tracking
 
-Usage: xreal-panel [--tab NAME]
+Usage: holos-panel [--tab NAME]
 
-  -t, --tab NAME   Page to open: glasses, desktop, profiles, automation or sensors
-                   (optics, sense and telemetry work too)
+  -t, --tab NAME   Page to open: glasses, hands, desktop, profiles, automation or sensors
+                   (optics, gestures, camera, sense and telemetry work too)
   -h, --help       Show this";
 
 /// The page asked for on the command line.
@@ -46,7 +46,7 @@ fn main() {
         return;
     }
     let tab = tab_asked(rune::extra_args()).unwrap_or_else(|why| {
-        eprintln!("xreal-panel: {why}\n\n{HELP}");
+        eprintln!("holos-panel: {why}\n\n{HELP}");
         std::process::exit(2);
     });
 
@@ -70,10 +70,10 @@ fn app() -> App<State> {
         scenes: scenes::ALL,
         poll: Some(|s, _, tx| s.tick(tx)),
         on_key: Some(on_key),
-        ..AppSpec::new("XREAL Control Panel", (820.0, 740.0), scenes::blank, ui::view)
+        ..AppSpec::new("Holos", (820.0, 740.0), scenes::blank, ui::view)
     })
-    .app_id("xreal-panel")
-    // Only the sensors move by themselves, and they look smooth enough at this.
+    .app_id("holos-panel")
+    // Only the sensors and hands move by themselves, and they look smooth enough at this.
     .ambient_fps(60.0)
     .on_visibility(|s, shows, _| s.set_hidden(!shows))
     .on_quit_cleanup(Duration::from_secs(3), |s, cleanup, _| match &s.out {
@@ -111,10 +111,20 @@ mod arguments {
     fn pages_open_by_their_old_names_too() {
         let ask = |args: &[&str]| tab_asked(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>());
         assert_eq!(ask(&[]), Ok(None));
-        assert_eq!(ask(&["--tab", "optics"]), Ok(Some(Tab::Glasses)));
-        assert_eq!(ask(&["-t", "profiles"]), Ok(Some(Tab::Profiles)));
+        for (names, tab) in [
+            (&["glasses", "optics"][..], Tab::Glasses),
+            (&["hands", "gestures", "camera"], Tab::Hands),
+            (&["desktop", "display", "parallax"], Tab::Desktop),
+            (&["profiles", "profile"], Tab::Profiles),
+            (&["automation", "sense"], Tab::Automation),
+            (&["sensors", "Telemetry", "info"], Tab::Sensors),
+        ] {
+            for name in names {
+                assert_eq!(ask(&["--tab", name]), Ok(Some(tab)), "{name}");
+            }
+        }
+        assert_eq!(ask(&["-t", "hands"]), Ok(Some(Tab::Hands)));
         assert_eq!(ask(&["--tab=sense"]), Ok(Some(Tab::Automation)));
-        assert_eq!(ask(&["--tab", "Telemetry"]), Ok(Some(Tab::Sensors)));
         assert!(ask(&["--tab", "nowhere"]).is_err());
         assert!(ask(&["--tab"]).is_err());
     }

@@ -1,5 +1,5 @@
 #!/usr/bin/node
-// holofact-view — Full-SBS 3D / 2.5D Holofact launcher, local server, WS head-pose
+// holofact-view — Full-SBS 3D / 2.5D Holofact launcher, local server, WS pose and hands
 // bridge, single-file packer, and headless GPU optical auditor for XREAL 1S.
 
 import { spawn } from "node:child_process";
@@ -69,7 +69,8 @@ Viewing options:
   --mode auto|sbs|mono|anaglyph|tb  Render mode (default: auto)
   --dimmer keep|clear|shade|theater Temporary electrochromic dimmer (default: keep)
   --clear                           Shortcut for --dimmer clear (transparent AR glass)
-  --no-head-track                   Disable xreal-sense WebSocket head-pose bridge
+  --no-head-track                   Disable Holos head tracking
+  --hands                           Temporarily enable Holos spatial hand tracking
   --no-pause-parallax               Keep xreal-parallax running underneath fullscreen
   --tile [tb|sbs]                   Gate 3 tiled 3D pane on XREAL-EYE (default layout: tb)
   --timeout <secs>                  Auto-exit safety timer in seconds (0 = unlimited)
@@ -84,6 +85,7 @@ function parseArgs(argv) {
     mode: "auto",
     dimmer: "keep",
     headTrack: true,
+    hands: false,
     pauseParallax: false,
     tile: false,
     tileLayout: "tb",
@@ -106,6 +108,7 @@ function parseArgs(argv) {
     else if (a === "--mode") opts.mode = argv[++i] || "auto";
     else if (a === "--dimmer") opts.dimmer = argv[++i] || "keep";
     else if (a === "--clear") opts.dimmer = "clear";
+    else if (a === "--hands") opts.hands = true;
     else if (a === "--no-head-track") opts.headTrack = false;
     else if (a === "--no-pause-parallax") opts.pauseParallax = false;
     else if (a === "--tile") {
@@ -404,7 +407,9 @@ async function main() {
     shuttingDown = true;
     if (timeoutHandle) clearTimeout(timeoutHandle);
 
-    if (wsBridge) wsBridge.stop();
+    if (wsBridge && (await wsBridge.stop()) === false && wsBridge.restoreHands) {
+      process.stderr.write("[holofact-view] Could not restore hand tracking. Check that Holos is running.\n");
+    }
 
     // Keep Chrome alive as a pure-#000000 fullscreen veil during `mode-3d off` until DP-1 drops!
     await lifecycle.restore({ killBrowser });
@@ -443,7 +448,11 @@ async function main() {
 
     wsBridge = new SenseWsBridge({
       token,
-      enabled: opts.headTrack,
+      enabled: opts.headTrack || opts.hands,
+      headTrack: opts.headTrack,
+      autoSpatialHands: true,
+      enableHands: opts.hands,
+      onHandsOverride: (settings) => lifecycle.saveHandsOverride(settings),
       rateHz: 60,
       onCloseCommand: () => shutdown(0),
     });

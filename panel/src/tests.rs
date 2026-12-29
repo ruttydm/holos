@@ -4,9 +4,12 @@ use std::time::Duration;
 
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
-use crate::model::Glasses;
+use serde_json::json;
+
+use crate::model::{Glasses, Hands};
 use crate::state::{Out, State, Tab};
 use crate::system::{Answer, GLIDE, REPLUG, Source};
+use crate::ui::joints;
 use crate::{app, scenes};
 
 const WINDOW: (f32, f32) = (820.0, 1400.0);
@@ -37,56 +40,51 @@ fn key(rt: &mut Runtime<State>, key: Key) {
 #[test]
 fn each_control_sends_its_command() {
     let glasses = [
-        ("lenses", "radio", "Theater", "xreal-sense glasses set dimmer theater"),
-        ("page/screen", "switch", "UltraWide", "xreal-sense glasses set ultrawide on"),
-        ("page/screen", "switch", "Stabilizer", "xreal-sense glasses set stabilizer off"),
-        ("input", "radio", "3D side by side", "xreal-sense glasses set mode-3d on"),
-        ("off-after", "radio", "Never", "xreal-sense glasses set auto-shutdown never"),
-        ("off-after", "radio", "30 s", "xreal-sense glasses set auto-shutdown 30s"),
-        ("power", "switch", "Sleep when taken off", "xreal-sense glasses set proximity-sleep off"),
-        ("actions", "button", "Recenter", "xreal-sense glasses recenter"),
+        ("lenses", "radio", "Theater", "holos glasses set dimmer theater"),
+        ("page/screen", "switch", "UltraWide", "holos glasses set ultrawide on"),
+        ("page/screen", "switch", "Stabilizer", "holos glasses set stabilizer off"),
+        ("input", "radio", "3D side by side", "holos glasses set mode-3d on"),
+        ("off-after", "radio", "Never", "holos glasses set auto-shutdown never"),
+        ("off-after", "radio", "30 s", "holos glasses set auto-shutdown 30s"),
+        ("power", "switch", "Sleep when taken off", "holos glasses set proximity-sleep off"),
+        ("actions", "button", "Recenter", "holos glasses recenter"),
     ];
     let desktop = [
-        ("screens", "switch", "Laptop screen", "xreal laptop on"),
-        ("screens", "switch", "Mirror", "xreal mirror on"),
-        ("screens", "switch", "Only the glasses", "xreal auto off"),
-        ("scale", "radio", "1.33×", "xreal scale 1.333"),
-        ("rate", "radio", "90 Hz", "xreal rate 90"),
-        ("styles", "radio", "Cyber Horizon", "xreal-sense config set parallax.style cyber_grid"),
-        ("tracking", "radio", "Stays put", "xreal-sense config set parallax.tracking anchor"),
-        ("speed", "radio", "Lively", "xreal-sense config set parallax.animation_speed 1"),
-        ("depth", "switch", "Moving background", "xreal-sense config set parallax.animate false"),
-        ("depth", "switch", "Window shadows", "xreal-sense config set parallax.tile_shadows false"),
-        ("depth", "switch", "Floating windows", "xreal-sense config set parallax.floating_glass true"),
-        ("depth", "switch", "Reverse direction", "xreal-sense config set parallax.invert true"),
-        ("depth", "switch", "Depth behind windows", "xreal-sense config set parallax.enabled false"),
+        ("screens", "switch", "Laptop screen", "holos-display laptop on"),
+        ("screens", "switch", "Mirror", "holos-display mirror on"),
+        ("screens", "switch", "Only the glasses", "holos-display auto off"),
+        ("scale", "radio", "1.33×", "holos-display scale 1.333"),
+        ("rate", "radio", "90 Hz", "holos-display rate 90"),
+        ("styles", "radio", "Cyber Horizon", "holos config set parallax.style cyber_grid"),
+        ("tracking", "radio", "Stays put", "holos config set parallax.tracking anchor"),
+        ("speed", "radio", "Lively", "holos config set parallax.animation_speed 1"),
+        ("depth", "switch", "Moving background", "holos config set parallax.animate false"),
+        ("depth", "switch", "Window shadows", "holos config set parallax.tile_shadows false"),
+        ("depth", "switch", "Floating windows", "holos config set parallax.floating_glass true"),
+        ("depth", "switch", "Reverse direction", "holos config set parallax.invert true"),
+        ("depth", "switch", "Depth behind windows", "holos config set parallax.enabled false"),
     ];
     let automation = [
-        ("sensitivity", "radio", "Reclined", "xreal-sense config set worn.preset reclined"),
-        ("delay", "radio", "10 s", "xreal-sense config set worn.off_delay_secs 10"),
-        ("off", "switch", "Lock the screen", "xreal-sense config set actions.on_take_off.lock_screen false"),
-        ("off", "switch", "Pause what is playing", "xreal-sense config set actions.on_take_off.pause_media false"),
-        (
-            "off",
-            "switch",
-            "Turn the laptop screen on",
-            "xreal-sense config set actions.on_take_off.laptop_screen_on false",
-        ),
+        ("sensitivity", "radio", "Reclined", "holos config set worn.preset reclined"),
+        ("delay", "radio", "10 s", "holos config set worn.off_delay_secs 10"),
+        ("off", "switch", "Lock the screen", "holos config set actions.on_take_off.lock_screen false"),
+        ("off", "switch", "Pause what is playing", "holos config set actions.on_take_off.pause_media false"),
+        ("off", "switch", "Turn the laptop screen on", "holos config set actions.on_take_off.laptop_screen_on false"),
         (
             "on",
             "switch",
             "Turn the laptop screen off",
-            "xreal-sense config set actions.on_put_on.laptop_screen_off_if_auto false",
+            "holos config set actions.on_put_on.laptop_screen_off_if_auto false",
         ),
-        ("on", "switch", "Stay awake", "xreal-sense config set idle.inhibit_while_worn false"),
-        ("on", "switch", "Play sound in the glasses", "xreal-sense config set audio.follow_me false"),
-        ("on", "switch", "Use their microphone too", "xreal-sense config set audio.switch_mic true"),
-        ("worn", "switch", "Notice when the glasses go on and off", "xreal-sense config set worn.enabled false"),
-        ("access", "switch", "Allow changing the glasses", "xreal-sense config set glasses_control.enabled false"),
+        ("on", "switch", "Stay awake", "holos config set idle.inhibit_while_worn false"),
+        ("on", "switch", "Play sound in the glasses", "holos config set audio.follow_me false"),
+        ("on", "switch", "Use their microphone too", "holos config set audio.switch_mic true"),
+        ("worn", "switch", "Notice when the glasses go on and off", "holos config set worn.enabled false"),
+        ("access", "switch", "Allow changing the glasses", "holos config set glasses_control.enabled false"),
     ];
     let sensors = [
-        ("head", "button", "Recenter", "xreal-sense glasses recenter"),
-        ("head", "button", "Calibrate", "xreal-sense recalibrate"),
+        ("head", "button", "Recenter", "holos glasses recenter"),
+        ("head", "button", "Calibrate", "holos recalibrate"),
     ];
     let pages: [(Tab, &[(&str, &str, &str, &str)]); 4] =
         [(Tab::Glasses, &glasses), (Tab::Desktop, &desktop), (Tab::Automation, &automation), (Tab::Sensors, &sensors)];
@@ -132,9 +130,9 @@ fn a_locked_panel_can_be_unlocked_on_the_spot() {
     s.config.as_mut().unwrap().assume("glasses_control.enabled", false);
     let mut rt = panel(s);
     rt.click_by_role("button", "Allow");
-    assert_eq!(sent(&mut rt), ["xreal-sense config set glasses_control.enabled true"]);
+    assert_eq!(sent(&mut rt), ["holos config set glasses_control.enabled true"]);
     rt.click_by_role("radio", "Theater");
-    assert_eq!(sent(&mut rt), ["xreal-sense glasses set dimmer theater"]);
+    assert_eq!(sent(&mut rt), ["holos glasses set dimmer theater"]);
 }
 
 fn drag(rt: &mut Runtime<State>, from: (f32, f32), to: (f32, f32)) {
@@ -157,7 +155,7 @@ fn the_screen_moves_once_a_drag_is_over() {
         drag(&mut rt, (x, y), (x + 60.0, y));
         let commands = sent(&mut rt);
         assert_eq!(commands.len(), 1, "{commands:?}");
-        assert!(commands[0].starts_with(&format!("xreal-sense glasses set {to}")), "{commands:?}");
+        assert!(commands[0].starts_with(&format!("holos glasses set {to}")), "{commands:?}");
     }
     let g = rt.state.glasses.as_ref().unwrap();
     assert!(g.screen_size_pct.is_some_and(|p| (106..=130).contains(&p)), "{:?}", g.screen_size_pct);
@@ -170,9 +168,9 @@ fn brightness_follows_the_hand() {
     drag(&mut rt, (x, y), (x - 150.0, y));
     let commands = sent(&mut rt);
     assert!(commands.len() > 2, "{commands:?}");
-    assert!(commands.iter().all(|c| c.starts_with("xreal-sense glasses set brightness ")), "{commands:?}");
+    assert!(commands.iter().all(|c| c.starts_with("holos glasses set brightness ")), "{commands:?}");
     let last = rt.state.glasses.as_ref().unwrap().brightness.unwrap();
-    assert_eq!(commands.last().unwrap(), &format!("xreal-sense glasses set brightness {last}"));
+    assert_eq!(commands.last().unwrap(), &format!("holos glasses set brightness {last}"));
 }
 
 #[test]
@@ -196,7 +194,7 @@ fn a_profile_is_saved_with_its_note() {
     rt.click("new-note");
     key(&mut rt, Key::Text("Dim".into()));
     key(&mut rt, Key::Enter);
-    assert_eq!(sent(&mut rt), ["xreal-sense profile save Night train --description Dim"]);
+    assert_eq!(sent(&mut rt), ["holos profile save Night train --description Dim"]);
     assert!(rt.state.name.text.is_empty() && rt.state.note.text.is_empty());
 }
 
@@ -204,14 +202,11 @@ fn a_profile_is_saved_with_its_note() {
 fn profiles_are_applied_updated_and_deleted() {
     let mut rt = panel(scenes::worn(Tab::Profiles));
     rt.click_by_role_in("profile-current", "button", "Apply");
-    assert_eq!(sent(&mut rt), ["xreal-sense profile apply current"]);
+    assert_eq!(sent(&mut rt), ["holos profile apply current"]);
     assert_eq!(rt.state.profiles.as_ref().unwrap().active.as_deref(), Some("current"));
 
     rt.click_by_role_in("profile-current", "button", "Save the current settings into Current");
-    assert_eq!(
-        sent(&mut rt),
-        ["xreal-sense profile save Current --description Default live XREAL 1S settings --id current"]
-    );
+    assert_eq!(sent(&mut rt), ["holos profile save Current --description Default live XREAL 1S settings --id current"]);
 
     // Deleting takes a second click, and Escape is a no.
     rt.click_by_role("button", "Delete Current");
@@ -220,7 +215,7 @@ fn profiles_are_applied_updated_and_deleted() {
     assert!(rt.state.deleting.is_none());
     rt.click_by_role("button", "Delete Current");
     rt.click_by_role("button", "Delete");
-    assert_eq!(sent(&mut rt), ["xreal-sense profile delete current"]);
+    assert_eq!(sent(&mut rt), ["holos profile delete current"]);
     assert!(rt.find("profile-current").is_none());
 }
 
@@ -240,7 +235,8 @@ fn a_command_that_failed_puts_the_control_back() {
 #[test]
 fn keys_switch_pages() {
     let mut rt = panel(scenes::worn(Tab::Glasses));
-    for (digit, tab) in ['2', '3', '4', '5', '1'].into_iter().zip([
+    for (digit, tab) in ['2', '3', '4', '5', '6', '1'].into_iter().zip([
+        Tab::Hands,
         Tab::Desktop,
         Tab::Profiles,
         Tab::Automation,
@@ -250,7 +246,7 @@ fn keys_switch_pages() {
         key(&mut rt, Key::Command(digit));
         assert_eq!(rt.state.tab, tab);
     }
-    key(&mut rt, Key::Command('6'));
+    key(&mut rt, Key::Command('7'));
     assert_eq!(rt.state.tab, Tab::Glasses);
     rt.click_by_role("tab", "Sensors");
     assert_eq!(rt.state.tab, Tab::Sensors);
@@ -311,7 +307,7 @@ fn a_choice_is_made_from_the_keyboard() {
         assert_ne!(focused(&rt).as_deref(), Some("Clear"), "Tab goes to the chosen one");
     }
     key(&mut rt, Key::Right);
-    assert_eq!(sent(&mut rt), ["xreal-sense glasses set dimmer theater"]);
+    assert_eq!(sent(&mut rt), ["holos glasses set dimmer theater"]);
 }
 
 #[test]
@@ -320,4 +316,216 @@ fn focus_does_not_jump_when_the_page_changes() {
     rt.focus_by_role("switch", "UltraWide");
     key(&mut rt, Key::Command('2'));
     assert_eq!(focused(&rt), None);
+}
+
+#[test]
+fn hands_are_set_up_with_or_without_glasses() {
+    let controls = [
+        ("tracking", "switch", "Camera hand tracking", "holos hands on --save"),
+        ("tracking", "switch", "Camera hand tracking", "holos hands off --save"),
+        ("mode", "radio", "Spatial", "holos hands mode spatial --save"),
+        ("mode", "radio", "Passthrough", "holos hands mode passthrough --save"),
+        ("mode", "radio", "Desktop", "holos hands mode desktop --save"),
+        ("dial", "radio", "Volume", "holos config set hands.desktop_bindings.wrist_dial volume"),
+        ("dial", "radio", "Brightness", "holos config set hands.desktop_bindings.wrist_dial brightness"),
+        ("dial", "radio", "Off", "holos config set hands.desktop_bindings.wrist_dial none"),
+        ("dial", "radio", "Auto", "holos config set hands.desktop_bindings.wrist_dial auto"),
+        ("fps", "radio", "15 Hz", "holos config set hands.target_fps 15"),
+        ("fps", "radio", "30 Hz", "holos config set hands.target_fps 30"),
+    ];
+    for s in [scenes::worn(Tab::Hands), scenes::unplugged(Tab::Hands)] {
+        let mut rt = panel(s);
+        for (within, role, name, command) in controls {
+            rt.click_by_role_in(within, role, name);
+            assert_eq!(sent(&mut rt), [command], "{name}");
+        }
+    }
+}
+
+#[test]
+fn the_guard_and_the_pinch_are_saved_once_a_drag_is_over() {
+    let mut rt = panel(scenes::unplugged(Tab::Hands));
+    for (slider, key, range) in
+        [("guard-zone", "hands.keyboard_guard_y", 0.65..=0.87), ("pinch", "hands.pinch_engage_ratio", 0.30..=0.44)]
+    {
+        let (x, y) = rt.find(&format!("{slider}/track")).unwrap();
+        drag(&mut rt, (x, y), (x - 60.0, y));
+        let value = rt.state.number(key).unwrap();
+        assert!(range.contains(&value), "{key} {value}");
+        assert_eq!(sent(&mut rt), [format!("holos config set {key} {value}")]);
+        assert!(value.to_string().len() <= 4, "{value} is in hundredths");
+    }
+}
+
+/// The hands page while the daemon says `hands`, without glasses.
+fn seeing(hands: Hands) -> Runtime<State> {
+    panel(scenes::with_hands(scenes::unplugged(Tab::Hands), hands))
+}
+
+/// What the view of the hands is called, for who can't see it.
+fn view_says(rt: &Runtime<State>, words: &str) {
+    assert!(rt.find_by_role("img", words).is_ok(), "the view should say {words:?}");
+}
+
+#[test]
+fn the_view_shows_the_joints_and_the_gesture() {
+    let mut rt = seeing(scenes::pinching());
+    view_says(&rt, "One hand: Pinch Drag");
+    for part in ["hand-1", "guard", "gesture", "status"] {
+        assert!(rt.find(&format!("hands-view/{part}")).is_some(), "{part}");
+    }
+    assert!(rt.find("hands-view/empty").is_none() && rt.find("hands-view/cursor").is_none());
+
+    // The next state comes in, with the page open.
+    let mut live = rt.state.live.clone().unwrap();
+    live.hands = Some(scenes::pointing());
+    let next = live.clone();
+    rt.update(|s, _| assert!(s.hear(Some(next))));
+    rt.frame(0.1);
+    view_says(&rt, "One hand: Point Dwell");
+    assert!(rt.find("hands-view/cursor").is_some());
+
+    live.hands = Some(scenes::zooming());
+    rt.update(|s, _| assert!(s.hear(Some(live))));
+    rt.frame(0.1);
+    view_says(&rt, "2 hands: Two-Hand Zoom");
+    assert!(rt.find("hands-view/hand-2").is_some());
+    assert!(rt.find("hands-view/guard").is_none(), "only typing on the desktop needs it");
+}
+
+#[test]
+fn joints_keep_their_place_in_the_picture() {
+    let mut hand = scenes::pinching().hands.remove(0);
+    // Twice as wide as high: the 4:3 picture is in the middle.
+    let at = joints(&hand, [600.0, 300.0]).unwrap();
+    for (joint, [x, y, _]) in at.iter().zip(&hand.landmarks) {
+        assert!((joint[0] - (100.0 + x * 400.0)).abs() < 0.01 && (joint[1] - y * 300.0).abs() < 0.01, "{joint:?}");
+    }
+    hand.landmarks[8] = [1.7, -0.4, 0.0];
+    assert_eq!(joints(&hand, [600.0, 300.0]).unwrap()[8], [500.0, 0.0], "never outside it");
+    hand.landmarks.pop();
+    assert_eq!(joints(&hand, [600.0, 300.0]), None);
+    // A hand that can't be drawn doesn't take the page with it.
+    view_says(&seeing(Hands { hands: vec![hand], ..scenes::camera(json!({})) }), "One hand");
+}
+
+#[test]
+fn an_empty_view_says_why() {
+    view_says(&panel(scenes::unplugged(Tab::Hands)), "Camera off · Private");
+    view_says(&seeing(scenes::camera(json!({}))), "Raise a hand above the keyboard guard");
+    view_says(&seeing(scenes::camera(json!({"mode": "spatial"}))), "Raise a hand in front of the camera");
+    view_says(&seeing(scenes::camera(json!({"active": false}))), "Starting the camera");
+    let mut broken = seeing(scenes::camera(json!({"error": "No camera at /dev/video0"})));
+    view_says(&broken, "The camera isn't running");
+    broken.click_by_role("switch", "Camera hand tracking");
+    broken.frame(0.1);
+    view_says(&broken, "Camera off · Private");
+
+    // Whatever is saved, there is no camera without the daemon.
+    let mut s = scenes::with_hands(scenes::unplugged(Tab::Hands), scenes::pinching());
+    s.live = None;
+    view_says(&panel(s), "Camera off · Private");
+}
+
+#[test]
+fn the_camera_switch_follows_the_daemon() {
+    let mut s = scenes::unplugged(Tab::Glasses);
+    let off = s.live.clone();
+    let mut on = off.clone().unwrap();
+    on.hands = Some(scenes::camera(json!({})));
+
+    // Turned on elsewhere, and not saved: it is on all the same.
+    assert!(s.hear(Some(on.clone())), "the sidebar shows it on every page");
+    assert_eq!((s.flag("hands.enabled"), s.camera_on()), (Some(false), Some(true)));
+    assert!(!s.hear(Some(on.clone())), "nothing new");
+
+    // Turned off here: what the daemon said just before doesn't turn it on again.
+    s.set_camera(false);
+    s.hear(Some(on.clone()));
+    assert_eq!(s.camera_on(), Some(false));
+    s.hear(off);
+    assert_eq!(s.camera_on(), Some(false));
+    // But once it has followed, it is believed again.
+    s.hear(Some(on));
+    assert_eq!(s.camera_on(), Some(true));
+}
+
+#[test]
+fn only_pages_that_show_hands_follow_every_move() {
+    let mut moved = scenes::pinching();
+    moved.hands[0].landmarks[8][0] += 0.01;
+    for (tab, follows) in [(Tab::Hands, true), (Tab::Sensors, true), (Tab::Glasses, false), (Tab::Desktop, false)] {
+        let mut s = scenes::with_hands(scenes::unplugged(tab), scenes::pinching());
+        let mut live = s.live.clone().unwrap();
+        live.hands = Some(moved.clone());
+        assert_eq!(s.hear(Some(live)), follows, "{tab:?}");
+    }
+}
+
+#[test]
+fn missing_models_are_fetched_once_and_the_camera_started_again() {
+    let mut rt = seeing(scenes::camera(json!({"active": false, "models_ready": false, "error": "no models"})));
+    rt.click_by_role("button", "Download Models (~8 MB)");
+    let Out::Kept(kept) = &rt.state.out else { unreachable!() };
+    assert!(kept[0].aside, "nothing waits for it");
+    assert_eq!(sent(&mut rt), ["holos hands setup"]);
+    rt.frame(0.1);
+    let _ = rt.try_click_by_role_in("models", "button", "Downloading…");
+    assert!(sent(&mut rt).is_empty());
+
+    rt.update(|s, tx| assert!(s.models_came(Err("no network".into()), tx)));
+    assert!(rt.state.toast.as_ref().is_some_and(|t| t.error) && !rt.state.downloading);
+    assert!(sent(&mut rt).is_empty());
+
+    rt.update(|s, tx| assert!(s.models_came(Ok(()), tx)));
+    assert_eq!(rt.state.toast.as_ref().unwrap().text, "Hand models installed");
+    assert_eq!(sent(&mut rt), ["holos hands off", "holos hands on --save"]);
+
+    // It isn't turned on by a download.
+    let mut rt = panel(scenes::unplugged(Tab::Hands));
+    rt.update(|s, tx| assert!(s.models_came(Ok(()), tx)));
+    assert_eq!(sent(&mut rt), ["holos hands off"]);
+}
+
+/// The words in the sidebar: what it is about, and how that is.
+fn identity(s: State) -> String {
+    let rt = panel(s);
+    let said = rt.elements().into_iter().filter(|e| e.path.contains("/identity/")).filter_map(|e| e.text);
+    said.collect::<Vec<_>>().join(": ")
+}
+
+#[test]
+fn holos_is_itself_without_glasses() {
+    let tab = Tab::Glasses;
+    assert_eq!(identity(scenes::unplugged(tab)), "Holos: Standalone");
+    assert_eq!(identity(scenes::with_hands(scenes::unplugged(tab), scenes::pointing())), "Holos: Hands active");
+    let broken = scenes::camera(json!({"error": "no camera"}));
+    assert_eq!(identity(scenes::with_hands(scenes::unplugged(tab), broken)), "Holos: Hands not working");
+    let mut old = scenes::unplugged(tab);
+    old.live.as_mut().unwrap().hands = None;
+    old.config = None;
+    assert_eq!(identity(old), "Holos: Not connected");
+    let mut stopped = scenes::unplugged(tab);
+    stopped.live = None;
+    assert_eq!(identity(stopped), "Holos: Daemon not running");
+
+    assert_eq!(identity(scenes::with_hands(scenes::worn(tab), scenes::pinching())), "XREAL 1S: Worn");
+    assert_eq!(identity(scenes::viture(tab)), "VITURE Pro: Worn");
+}
+
+#[test]
+fn glasses_show_only_what_they_can_do() {
+    let mut rt = panel(scenes::viture(Tab::Glasses));
+    let shown = |rt: &Runtime<State>, key: &str| rt.find(key).is_some();
+    for key in ["lenses", "input", "less", "badge"] {
+        assert!(shown(&rt, key), "{key}");
+    }
+    for key in ["brightness", "color", "size", "distance", "ultrawide", "stabilizer", "power"] {
+        assert!(!shown(&rt, key), "{key}");
+    }
+    rt.click_by_role_in("actions", "button", "Recenter");
+    assert_eq!(sent(&mut rt), ["holos recenter"], "the daemon does it, as these glasses can't");
+
+    let rt = panel(scenes::worn(Tab::Glasses));
+    assert!(shown(&rt, "brightness") && shown(&rt, "power") && shown(&rt, "badge") && !shown(&rt, "less"));
 }

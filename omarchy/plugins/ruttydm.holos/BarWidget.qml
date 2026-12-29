@@ -7,17 +7,17 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
-// XREAL glasses bar panel. Hidden until the glasses are plugged in.
-// Preserves all automatic display hooks (`xreal connected|disconnected|reapply`),
-// subscribes to live worn state via `xreal-sense`, exposes quick optics, spatial
-// screen, profile switching, and display controls, and launches `xreal-panel`
-// for full settings, profile creation, and live telemetry.
+// Holos bar panel: multi-brand AR/XR glasses + standalone bare-hand gesture control.
+// Stays available even with no glasses plugged in so laptop hand control is always one click away.
+// Preserves automatic display hooks (`holos-display connected|disconnected|reapply`),
+// subscribes to live worn + hands state via `holos watch --events-only`, exposes quick
+// hand-tracking, optics, spatial screen, profile, and display controls, and opens `holos-panel`.
 Panel {
   id: root
-  moduleName: "ruttydm.xreal"
-  ipcTarget: "ruttydm.xreal"
+  moduleName: "ruttydm.holos"
+  ipcTarget: "ruttydm.holos"
 
-  property var info: ({ connected: false })
+  property var info: ({ connected: false, handsEnabled: false, handsActive: false, handsMode: "desktop", handsModelsReady: true })
   property var hw: ({ connected: false })
   property bool parallaxEnabled: false
   property var profileList: []
@@ -26,6 +26,11 @@ Panel {
 
   readonly property bool connected: info.connected === true
   readonly property bool hwConnected: hw.connected === true
+  readonly property bool handsEnabled: info.handsEnabled === true
+  readonly property bool handsActive: info.handsActive === true
+  readonly property string handsMode: info.handsMode || "desktop"
+  readonly property bool handsModelsReady: info.handsModelsReady !== false
+
   readonly property var rates: info.rates || []
   readonly property int maxRate: rates.length > 0 ? rates[0] : 0
   readonly property string ratePref: info.ratePref || "max"
@@ -42,16 +47,19 @@ Panel {
   readonly property string hwDimmer: typeof hw.dimmer === "string" ? hw.dimmer : ""
   readonly property bool hwUltraWide: hw.ultrawide === true
   readonly property bool hwStabilizer: hw.stabilizer === true
-  // Null on firmware that doesn't answer the size / distance commands.
   readonly property bool hwScreenAdjustable: typeof hw.screen_size_pct === "number" && typeof hw.screen_distance_m === "number"
 
   readonly property color fg: Commons.Color.popups.text
   readonly property color dim: Qt.darker(fg, 1.45)
   readonly property color accent: Commons.Color.accent
 
-  visible: connected
-  implicitWidth: connected ? button.implicitWidth : 0
+  visible: true
+  implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
+
+  function plainText(s) {
+    return String(s || "").replace(/[<>]/g, "")
+  }
 
   function refresh() {
     if (statusProc.running) statusProc.again = true
@@ -59,6 +67,10 @@ Panel {
   }
 
   function refreshGlasses() {
+    if (!root.connected) {
+      root.hw = ({ connected: false })
+      return
+    }
     if (glassesProc.running) glassesProc.again = true
     else glassesProc.running = true
   }
@@ -81,13 +93,23 @@ Panel {
   }
 
   function run(args) {
-    actionProc.queue.push(["xreal"].concat(args))
+    actionProc.queue.push(["holos-display"].concat(args))
     if (!actionProc.running) actionProc.next()
   }
 
-  function runSense(args, refreshAfter) {
-    senseCmdProc.queue.push({ cmd: ["xreal-sense"].concat(args), refreshAfter: refreshAfter || "glasses" })
-    if (!senseCmdProc.running) senseCmdProc.next()
+  function runHolos(args, refreshAfter) {
+    holosCmdProc.queue.push({ cmd: ["holos"].concat(args), refreshAfter: refreshAfter || "status" })
+    if (!holosCmdProc.running) holosCmdProc.next()
+  }
+
+  function setHandsEnabled(on) {
+    optimistic({ handsEnabled: on, handsActive: on })
+    runHolos(["hands", on ? "on" : "off"], "status")
+  }
+
+  function setHandsMode(mode) {
+    optimistic({ handsMode: mode })
+    runHolos(["hands", "mode", mode], "status")
   }
 
   function setHw(setting, val) {
@@ -102,21 +124,20 @@ Panel {
     var refreshAfter = "glasses"
     if (setting === "ultrawide") refreshAfter = "all"
     else if (setting === "size" || setting === "distance") refreshAfter = "screen"
-    runSense(["glasses", "set", setting, String(val)], refreshAfter)
+    runHolos(["glasses", "set", setting, String(val)], refreshAfter)
   }
 
   function applyProfile(id) {
     root.activeProfile = id
-    runSense(["profile", "apply", id], "all")
+    runHolos(["profile", "apply", id], "all")
   }
 
   function openControlPanel(tab) {
-    var cmd = tab ? ["xreal-panel", "--tab", tab] : ["xreal-panel"]
+    var cmd = tab ? ["holos-panel", "--tab", tab] : ["holos-panel"]
     Quickshell.execDetached(cmd)
     root.close()
   }
 
-  // Show a choice at once; the next status read confirms it.
   function optimistic(patch) {
     var next = {}
     for (var k in root.info) next[k] = root.info[k]
@@ -146,8 +167,6 @@ Panel {
     if (!was && parsed.connected === true) {
       if (!locked) run(["connected"])
     } else if (was && parsed.connected !== true) {
-      root.close()
-      // On Asahi apple-dcp, DPMS sleep while locked drops DP HPD while USB 3318 remains attached.
       if (!locked || !usb) run(["disconnected"])
     } else if (was && !locked && (prev.width !== parsed.width || prev.height !== parsed.height)) {
       run(["reapply"])
@@ -190,17 +209,12 @@ Panel {
 
   onOpenedChanged: {
     if (opened) {
-      if (!root.connected) {
-        root.close()
-        return
-      }
       root.refreshOpenData()
     }
   }
 
   Component.onCompleted: refresh()
 
-  // Monitors come and go (and the laptop screen turns off/on): re-read.
   readonly property int monitorCount: Hyprland.monitors.values.length
   onMonitorCountChanged: debounce.restart()
 
@@ -213,12 +227,10 @@ Panel {
     }
   }
 
-  // A mode change from the glasses' own menu re-plugs DisplayPort, which the monitor-count
-  // hook above already catches, and worn state is pushed by senseWatchProc. So this poll is
-  // only a safety net: slow while closed, quicker while the panel is open.
+  // Slow safety-net poll only while connected or open; live worn & hands changes come via senseWatchProc.
   Timer {
     interval: root.opened ? 3000 : 30000
-    running: root.connected
+    running: root.connected || root.opened
     repeat: true
     onTriggered: root.refresh()
   }
@@ -226,7 +238,7 @@ Panel {
   Process {
     id: statusProc
     property bool again: false
-    command: ["xreal", "status"]
+    command: ["holos-display", "status"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.applyStatus(text)
@@ -237,7 +249,7 @@ Panel {
   Process {
     id: glassesProc
     property bool again: false
-    command: ["xreal-sense", "glasses", "status"]
+    command: ["holos", "glasses", "status"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.applyGlassesStatus(text)
@@ -248,7 +260,7 @@ Panel {
   Process {
     id: senseCfgProc
     property bool again: false
-    command: ["xreal-sense", "config", "get", "--json"]
+    command: ["holos", "config", "get", "--json"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.applySenseCfg(text)
@@ -259,7 +271,7 @@ Panel {
   Process {
     id: profilesProc
     property bool again: false
-    command: ["xreal-sense", "profile", "list", "--json"]
+    command: ["holos", "profile", "list", "--json"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.applyProfiles(text)
@@ -279,19 +291,19 @@ Panel {
   }
 
   Process {
-    id: senseCmdProc
+    id: holosCmdProc
     property var queue: []
-    property string lastRefresh: "glasses"
+    property string lastRefresh: "status"
     function next() {
       if (queue.length === 0) {
         if (lastRefresh === "all") {
           root.refreshOpenData()
-          // Ultrawide / 3D / profile switches re-plug DisplayPort for ~2 s: read again after.
           replugRefresh.restart()
         }
         else if (lastRefresh === "cfg") root.refreshSenseCfg()
         else if (lastRefresh === "screen") screenRefresh.restart()
-        else root.refreshGlasses()
+        else if (lastRefresh === "glasses") root.refreshGlasses()
+        else root.refresh()
         return
       }
       var item = queue.shift()
@@ -308,39 +320,46 @@ Panel {
     onTriggered: root.refreshOpenData()
   }
 
-  // The glasses animate size / distance for 500 ms, and in 2D a new distance also changes
-  // the size: read both once they have settled.
   Timer {
     id: screenRefresh
     interval: 700
     onTriggered: root.refreshGlasses()
   }
 
-  // Restart the event watcher if it exits while the glasses are still connected
-  // (e.g. `xreal-sense.service` restarted), otherwise live worn updates stop for good.
+  // Event-driven watcher (0% CPU idle): keeps worn state AND standalone hands state synced live.
   Timer {
     id: watchRetry
-    interval: 1500
-    onTriggered: if (root.connected && !senseWatchProc.running) senseWatchProc.running = true
+    interval: 2000
+    onTriggered: if (!senseWatchProc.running) senseWatchProc.running = true
   }
 
-  // Subscribe to xreal-sense discrete events while connected so worn state
-  // updates immediately in the panel and tooltip instead of waiting for a poll.
   Process {
     id: senseWatchProc
-    running: root.connected
-    command: ["xreal-sense", "watch", "--events-only"]
-    onExited: if (root.connected) watchRetry.restart()
+    running: true
+    command: ["holos", "watch", "--events-only"]
+    onExited: watchRetry.restart()
     stdout: SplitParser {
       onRead: function(line) {
         var msg
         try { msg = JSON.parse(line) } catch (e) { return }
         if (!msg || typeof msg !== "object") return
-        if (msg.type === "event" && msg.event === "worn_changed" && typeof msg.worn === "string") {
-          root.optimistic({ worn: msg.worn })
-          root.refresh()
-        } else if (msg.type === "state" && msg.worn && typeof msg.worn.state === "string") {
-          root.optimistic({ worn: msg.worn.state })
+        if (msg.type === "event") {
+          if (msg.event === "worn_changed" && typeof msg.worn === "string") {
+            root.optimistic({ worn: msg.worn })
+            root.refresh()
+          } else if (msg.event === "hands_state_changed" || msg.event === "connected" || msg.event === "disconnected") {
+            root.refresh()
+          }
+        } else if (msg.type === "state") {
+          var patch = {}
+          if (msg.worn && typeof msg.worn.state === "string") patch.worn = msg.worn.state
+          if (msg.hands && typeof msg.hands === "object") {
+            patch.handsEnabled = msg.hands.enabled === true
+            patch.handsActive = msg.hands.active === true
+            if (typeof msg.hands.mode === "string") patch.handsMode = msg.hands.mode
+            if (typeof msg.hands.models_ready === "boolean") patch.handsModelsReady = msg.hands.models_ready
+          }
+          root.optimistic(patch)
         }
       }
     }
@@ -350,17 +369,31 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: "\u{F02AA}"
-    active: root.opened
-    tooltipText: root.connected && !root.opened
-      ? strings.t("tooltip").arg(root.info.aspect || "").arg(root.info.refresh).arg(root.fmtScale(root.info.scale))
+    text: root.connected ? "\u{F02AA}" : (root.handsEnabled ? "\u{F0E47}" : "\u{F02AA}")
+    active: root.opened || root.handsEnabled
+    tooltipText: root.opened ? "" : (
+      (root.connected
+        ? strings.t("tooltip.glasses")
+            .arg(root.plainText(root.info.aspect || ""))
+            .arg(root.info.refresh)
+            .arg(root.fmtScale(root.info.scale))
           + (root.wornKnown ? " · " + root.wornLabel : "")
-          + "\n" + strings.t("rightClick")
-      : ""
+        : strings.t("tooltip.standalone"))
+      + " · "
+      + (root.handsEnabled
+          ? strings.t("tooltip.handsOn").arg(root.plainText(root.handsMode))
+          : strings.t("tooltip.handsOff"))
+      + "\n"
+      + (root.connected ? strings.t("rightClick.glasses") : strings.t("rightClick.standalone"))
+    )
     onPressed: function(b) {
       if (b === Qt.RightButton) {
-        root.optimistic({ laptop: root.info.laptop === "on" ? "off" : "on" })
-        root.run(["laptop", "toggle"])
+        if (root.connected) {
+          root.optimistic({ laptop: root.info.laptop === "on" ? "off" : "on" })
+          root.run(["laptop", "toggle"])
+        } else {
+          root.setHandsEnabled(!root.handsEnabled)
+        }
       } else {
         root.toggle()
       }
@@ -376,7 +409,6 @@ Panel {
     font.pixelSize: Style.font.caption
   }
 
-  // A label and its live value above a slider that applies on release.
   component ValueSlider: Column {
     id: valueSlider
     property string label: ""
@@ -424,7 +456,7 @@ Panel {
     anchorItem: button
     owner: root
     bar: root.bar
-    open: root.opened && root.connected
+    open: root.opened
     focusTarget: panel.loadedContent
     contentWidth: panel.fittedContentWidth(Style.space(356))
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)
@@ -448,7 +480,7 @@ Panel {
           width: parent.width
           spacing: Style.space(12)
 
-          // ---- Header: glyph, model, worn pill, Control Panel launch --------
+          // ---- Header: glyph, model / standalone status, pills, panel launch ----
           Row {
             width: parent.width
             spacing: Style.space(10)
@@ -462,7 +494,7 @@ Panel {
               Text {
                 anchors.centerIn: parent
                 textFormat: Text.PlainText
-                text: "\u{F02AA}"
+                text: root.connected ? "\u{F02AA}" : (root.handsEnabled ? "\u{F0E47}" : "\u{F02AA}")
                 color: root.accent
                 font.family: Style.font.family
                 font.pixelSize: Style.font.title || Style.font.subtitle * 1.4
@@ -479,29 +511,30 @@ Panel {
                 spacing: Style.space(6)
                 Text {
                   textFormat: Text.PlainText
-                  width: Math.min(implicitWidth, parent.width - (wornPill.visible ? wornPill.width + parent.spacing : 0))
+                  width: Math.min(implicitWidth, parent.width - (statusPill.visible ? statusPill.width + parent.spacing : 0))
                   anchors.verticalCenter: parent.verticalCenter
                   elide: Text.ElideRight
-                  text: root.info.model || "XREAL"
+                  text: root.connected ? (root.info.model || "Holos") : strings.t("standalone.title")
                   color: root.fg
                   font.family: Style.font.family
                   font.pixelSize: Style.font.subtitle
                   font.bold: true
                 }
                 Rectangle {
-                  id: wornPill
-                  visible: root.wornKnown
+                  id: statusPill
+                  visible: (root.connected && root.wornKnown) || root.handsEnabled
                   anchors.verticalCenter: parent.verticalCenter
-                  implicitWidth: wornRow.implicitWidth + Style.space(10)
-                  implicitHeight: wornRow.implicitHeight + Style.space(4)
+                  implicitWidth: pillRow.implicitWidth + Style.space(10)
+                  implicitHeight: pillRow.implicitHeight + Style.space(4)
                   width: implicitWidth
                   height: implicitHeight
                   radius: height / 2
-                  color: root.isWorn
+                  readonly property bool pillActive: root.connected ? root.isWorn : root.handsEnabled
+                  color: pillActive
                     ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.18)
                     : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.10)
                   Row {
-                    id: wornRow
+                    id: pillRow
                     anchors.centerIn: parent
                     spacing: Style.space(4)
                     Rectangle {
@@ -509,28 +542,35 @@ Panel {
                       height: width
                       radius: width / 2
                       anchors.verticalCenter: parent.verticalCenter
-                      color: root.isWorn ? root.accent : root.dim
+                      color: statusPill.pillActive ? root.accent : root.dim
                     }
                     Text {
                       textFormat: Text.PlainText
-                      text: root.wornLabel
-                      color: root.isWorn ? root.accent : root.dim
+                      text: root.connected && root.wornKnown
+                        ? root.wornLabel
+                        : (root.handsActive ? strings.t("hands.pillOn") : strings.t("hands.pillSleep"))
+                      color: statusPill.pillActive ? root.accent : root.dim
                       font.family: Style.font.family
                       font.pixelSize: Style.font.caption
-                      font.bold: root.isWorn
+                      font.bold: statusPill.pillActive
                     }
                   }
                 }
               }
 
               Text {
+                visible: root.connected
                 textFormat: Text.PlainText
                 text: strings.t("mode").arg(root.info.aspect || "").arg(root.info.width).arg(root.info.height).arg(root.info.refresh)
                 color: root.fg
                 font.family: Style.font.family
                 font.pixelSize: Style.font.body
               }
-              Caption { text: strings.t("feelsLike").arg(String(root.info.logical || "").replace("x", "×")) }
+              Caption {
+                text: root.connected
+                  ? strings.t("feelsLike").arg(String(root.info.logical || "").replace("x", "×"))
+                  : strings.t("standalone.subtitle")
+              }
             }
 
             Button {
@@ -545,6 +585,81 @@ Panel {
               horizontalPadding: Style.space(8)
               verticalPadding: Style.space(6)
               onClicked: root.openControlPanel("")
+            }
+          }
+
+          // ---- Hand Control (ALWAYS available: bare laptop OR with AR glasses) ----
+          PanelSeparator { foreground: root.fg }
+
+          Column {
+            width: parent.width
+            spacing: Style.space(8)
+
+            RowLayout {
+              width: parent.width
+              PanelSectionHeader {
+                text: strings.t("section.hands")
+                foreground: root.fg
+                Layout.alignment: Qt.AlignVCenter
+              }
+              Item { Layout.fillWidth: true }
+              Button {
+                text: strings.t("hands.configure")
+                foreground: root.fg
+                fontFamily: Style.font.family
+                fontSize: Style.font.caption
+                bordered: false
+                horizontalPadding: Style.space(6)
+                verticalPadding: Style.space(2)
+                onClicked: root.openControlPanel("hands")
+              }
+            }
+
+            Toggle {
+              width: parent.width
+              label: strings.t("hands.toggle")
+              description: root.handsEnabled ? strings.t("hands.toggle.descOn") : strings.t("hands.toggle.descOff")
+              foreground: root.fg
+              accent: root.accent
+              checked: root.handsEnabled
+              onClicked: root.setHandsEnabled(!root.handsEnabled)
+            }
+
+            Text {
+              visible: root.handsEnabled
+              textFormat: Text.PlainText
+              text: strings.t("hands.mode")
+              color: root.dim
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+            }
+
+            ButtonGroup {
+              visible: root.handsEnabled
+              foreground: root.fg
+              accent: root.accent
+              background: Commons.Color.popups.background
+              focusable: false
+              options: [
+                { value: "desktop", label: strings.t("hands.mode.desktop") },
+                { value: "spatial", label: strings.t("hands.mode.spatial") },
+                { value: "passthrough", label: strings.t("hands.mode.passthrough") }
+              ]
+              value: root.handsMode
+              onChanged: function(v) { root.setHandsMode(v) }
+            }
+
+            Button {
+              visible: !root.handsModelsReady
+              width: parent.width
+              text: strings.t("hands.setup")
+              foreground: root.fg
+              fontFamily: Style.font.family
+              fontSize: Style.font.caption
+              bordered: true
+              horizontalPadding: Style.space(10)
+              verticalPadding: Style.space(5)
+              onClicked: root.runHolos(["hands", "setup"], "status")
             }
           }
 
@@ -587,7 +702,7 @@ Panel {
                 model: root.profileList
                 delegate: Button {
                   required property var modelData
-                  text: modelData.name
+                  text: root.plainText(modelData.name)
                   foreground: root.fg
                   fontFamily: Style.font.family
                   fontSize: Style.font.caption
@@ -603,12 +718,12 @@ Panel {
 
           // ---- Optics (Brightness + Electrochromic Dimming) -----------------
           PanelSeparator {
-            visible: root.hwConnected
+            visible: root.connected && root.hwConnected
             foreground: root.fg
           }
 
           Column {
-            visible: root.hwConnected
+            visible: root.connected && root.hwConnected
             width: parent.width
             spacing: Style.space(8)
 
@@ -646,6 +761,7 @@ Panel {
             }
 
             Text {
+              visible: root.hwDimmer !== ""
               textFormat: Text.PlainText
               text: strings.t("dimmer")
               color: root.dim
@@ -654,6 +770,7 @@ Panel {
             }
 
             ButtonGroup {
+              visible: root.hwDimmer !== ""
               foreground: root.fg
               accent: root.accent
               background: Commons.Color.popups.background
@@ -670,12 +787,12 @@ Panel {
 
           // ---- Spatial Screen (UltraWide, Stabilizer, Recenter) -------------
           PanelSeparator {
-            visible: root.hwConnected
+            visible: root.connected && root.hwConnected
             foreground: root.fg
           }
 
           Column {
-            visible: root.hwConnected
+            visible: root.connected && root.hwConnected
             width: parent.width
             spacing: Style.space(6)
 
@@ -695,7 +812,7 @@ Panel {
                 bordered: true
                 horizontalPadding: Style.space(8)
                 verticalPadding: Style.space(3)
-                onClicked: root.runSense(["glasses", "recenter"], "glasses")
+                onClicked: root.runHolos(["glasses", "recenter"], "glasses")
               }
             }
 
@@ -710,7 +827,6 @@ Panel {
               onReleased: function(v) { root.setHw("size", v) }
             }
 
-            // Whole decimetres, because the slider only snaps to integers.
             ValueSlider {
               visible: root.hwScreenAdjustable
               label: strings.t("distance")
@@ -723,6 +839,7 @@ Panel {
             }
 
             Toggle {
+              visible: typeof root.hw.ultrawide === "boolean"
               width: parent.width
               label: strings.t("ultrawide")
               description: strings.t("ultrawide.desc")
@@ -733,6 +850,7 @@ Panel {
             }
 
             Toggle {
+              visible: typeof root.hw.stabilizer === "boolean"
               width: parent.width
               label: strings.t("stabilizer")
               description: strings.t("stabilizer.desc")
@@ -752,15 +870,19 @@ Panel {
               onClicked: {
                 var next = !root.parallaxEnabled
                 root.parallaxEnabled = next
-                root.runSense(["config", "set", "parallax.enabled", next ? "true" : "false"], "cfg")
+                root.runHolos(["config", "set", "parallax.enabled", next ? "true" : "false"], "cfg")
               }
             }
           }
 
-          PanelSeparator { foreground: root.fg }
+          PanelSeparator {
+            visible: root.connected
+            foreground: root.fg
+          }
 
           // ---- Screens -------------------------------------------------------
           Column {
+            visible: root.connected
             width: parent.width
             spacing: Style.space(6)
             PanelSectionHeader { text: strings.t("section.screens"); foreground: root.fg }
@@ -793,10 +915,14 @@ Panel {
             }
           }
 
-          PanelSeparator { foreground: root.fg }
+          PanelSeparator {
+            visible: root.connected
+            foreground: root.fg
+          }
 
           // ---- Scale ---------------------------------------------------------
           Column {
+            visible: root.connected
             width: parent.width
             spacing: Style.space(8)
             PanelSectionHeader { text: strings.t("section.scale"); foreground: root.fg }
@@ -822,10 +948,14 @@ Panel {
             Caption { text: strings.t("scale.hint") }
           }
 
-          PanelSeparator { foreground: root.fg }
+          PanelSeparator {
+            visible: root.connected
+            foreground: root.fg
+          }
 
           // ---- Refresh rate --------------------------------------------------
           Column {
+            visible: root.connected
             width: parent.width
             spacing: Style.space(8)
             PanelSectionHeader { text: strings.t("section.refresh"); foreground: root.fg }

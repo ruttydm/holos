@@ -1,0 +1,90 @@
+# Pull-request and main checks for Holos on Bowerbird Cloud runners.
+# Conventions and shared policy: ruttydm/ginger-dev ci/README.md.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: holos-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  policy:
+    runs-on: bowerbird-ubuntu-24.04-1cpu
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Shared workflow policy
+        uses: ruttydm/ginger-dev/.github/actions/workflow-policy@44ec1dbc0a5b0f35ef4f8ebd838bef6c24a1066c # v3.0.0
+
+  holofacts:
+    runs-on: bowerbird-ubuntu-24.04-1cpu
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.1
+      - name: Holofacts unit and bridge tests
+        run: node --test holofacts/tests/*.test.mjs
+      - name: Shell script syntax check
+        run: >-
+          bash -n
+          omarchy/bin/holos-display
+          omarchy/bin/xreal
+          scripts/install.sh
+          scripts/holos-stereo-test
+          scripts/xreal-stereo-test
+
+  daemon:
+    runs-on: bowerbird-ubuntu-24.04-4cpu
+    timeout-minutes: 25
+    container:
+      image: rust:1.100.0-trixie@sha256:e19840879045c951c905d0eaa9887f3439c62000e429963371b376bac8d38c31
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install hidapi and udev development headers
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends pkg-config libhidapi-dev libudev-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: holos-daemon
+          workspaces: . -> target
+      - name: Toolchain
+        run: rustc -V && cargo -V
+      - name: Test daemon, drivers, and hand-tracking engine
+        run: cargo test --locked
+
+  panel:
+    runs-on: bowerbird-ubuntu-24.04-4cpu
+    timeout-minutes: 25
+    container:
+      image: rust:1.100.0-trixie@sha256:e19840879045c951c905d0eaa9887f3439c62000e429963371b376bac8d38c31
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: holos-panel
+          workspaces: panel -> target
+      - name: Test Rune Control Panel
+        run: cargo test --manifest-path panel/Cargo.toml --locked -j 2

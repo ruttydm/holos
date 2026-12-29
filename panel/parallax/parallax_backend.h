@@ -22,7 +22,7 @@ class ParallaxBackend : public QObject {
     Q_PROPERTY(bool active READ active NOTIFY poseChanged)
     Q_PROPERTY(double animPhase READ animPhase NOTIFY animChanged)
 
-    // ---- Config properties (hot-reloaded from xreal-sense config.toml) ----
+    // ---- Config properties (hot-reloaded from holos config.toml) ----
     Q_PROPERTY(QString style READ style NOTIFY configChanged)
     Q_PROPERTY(QString tracking READ tracking NOTIFY configChanged)
     Q_PROPERTY(double strength READ strength NOTIFY configChanged)
@@ -39,7 +39,7 @@ class ParallaxBackend : public QObject {
     Q_PROPERTY(QColor cyanColor READ cyanColor NOTIFY themeChanged)
     Q_PROPERTY(QColor fgColor READ fgColor NOTIFY themeChanged)
 
-    // ---- Visible Hyprland window rects on XREAL monitor (for floating-tile cast shadows) ----
+    // ---- Visible Hyprland window rects on AR glasses monitor (for floating-tile cast shadows) ----
     Q_PROPERTY(QVariantList windowRects READ windowRects NOTIFY windowsChanged)
     Q_PROPERTY(QString targetMonitorName READ targetMonitorName NOTIFY monitorChanged)
 
@@ -84,7 +84,9 @@ signals:
     void monitorChanged();
 
 private:
+    bool needsWindowShadows() const;
     void loadThemeAndWallpaper();
+    void parseThemeColors(const QByteArray &out);
     void setupWatchers();
     void refreshConfig();
     void refreshHyprlandWindows();
@@ -127,8 +129,9 @@ private:
     QTimer m_animTimer;
     QElapsedTimer m_animClock;
     QProcess m_cfgProc;
+    bool m_cfgTriedFallback = false;
 
-    // Theme & wallpaper
+    // Theme & wallpaper (fully async)
     QUrl m_wallpaperUrl;
     int m_wallpaperRev = 0;
     QColor m_bgColor{"#1e1e1e"};
@@ -136,11 +139,13 @@ private:
     QColor m_cyanColor{"#89b482"};
     QColor m_fgColor{"#d4be98"};
     QFileSystemWatcher m_watcher;
+    QProcess m_themeProc;
 
     // Hyprland socket2 + window rect sync
     QLocalSocket m_hyprSocket;
     QByteArray m_hyprBuf;
     QTimer m_hyprDebounce;
+    QTimer m_hyprReconnect;
     QProcess m_monProc;
     QProcess m_clientsProc;
     QByteArray m_lastMonOut;

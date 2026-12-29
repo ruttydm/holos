@@ -1,9 +1,9 @@
 ---
 name: holofact
-description: Author, verify, and launch stereoscopic 3D & 2.5D HTML Holofacts (Holographic Artifacts) that render interactively inline in T3 Code (html_render) and pop out into Full-SBS 3840x1080 floating AR holograms on the XREAL 1S with live xreal-sense head-tracked parallax.
+description: Author, verify, and launch stereoscopic 3D & 2.5D HTML Holofacts (Holographic Artifacts) that render interactively inline in T3 Code (html_render) and pop out into Full-SBS 3840x1080 floating AR holograms on the XREAL 1S with live Holos head tracking and optional bare-hand manipulation.
 ---
 
-# Holofact Authoring & Verification Skill
+# Holos Stark Lab — Holofact Authoring & Verification
 
 Use this skill whenever the user asks for a **Holofact**, **3D hologram**, **stereoscopic diagram**, **spatial visualization**, or **XREAL 1S 3D artifact**.
 
@@ -73,8 +73,22 @@ holofact-view --audit /abs/path/to/artifact.html --all-steps
 
 ---
 
-## 4. Standard Keyboard Controls (Automatic)
+## 4. Spatial Hand Controls
 
-Every Holofact automatically supports: `Space` (play/pause), `←`/`→` or `1`–`9` (steps), `[`/`]` (stereo depth `0%`–`150%`), `R` (recenter camera & head pose), `M` (cycle `Full-SBS` / `Mono` / `Anaglyph` / `Top-Bottom`), `H` (toggle `xreal-sense` head parallax), `Esc` (exit & restore 2D `1920×1200@120Hz`).
+Use `holos glasses status` to check the glasses. When the user requests bare-hand input, include the spatial launch command in the handoff.
+
+```bash
+holofact-view --hands /abs/path/to/artifact.html --clear
+```
+
+The flag temporarily enables Holos spatial hand tracking and restores the previous setting on exit. Without the flag, the viewer can use tracking that is already enabled and leaves a disabled webcam off.
+
+- Type A uses pinch and drag for damped orbit and two-hand spread for camera zoom. Type B uses pinch and drag for a subtle peek between layers.
+- Both formats use swipe left for the previous step and swipe right for the next. Keep primary content clear of the lower-right corner where the runtime draws a zero-parallax hand outline during detection.
+- The runtime supplies these controls automatically. Use `hf.onHands(fn)` for extra interactions. In Type A, `gameMode: true` leaves all gesture mapping to the game. Keep keyboard or pointer controls available for standalone previews and users without hand tracking.
+
+## 5. Standard Keyboard Controls (Automatic)
+
+Every Holofact automatically supports: `Space` (play/pause), `←`/`→` or `1`–`9` (steps), `[`/`]` (stereo depth `0%`–`150%`), `R` (recenter camera & head pose), `M` (cycle `Full-SBS` / `Mono` / `Anaglyph` / `Top-Bottom`), `H` (toggle Holos head parallax), `Esc` (exit & restore 2D `1920×1200@120Hz`).
 
 See [REFERENCE.md](REFERENCE.md) for the full API cheatsheet.
