@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/holos-logo.svg" alt="Holos" width="320" />
+</p>
+
 # Holos
 
 **Unified multi-brand AR/XR glasses daemon, standalone bare-hand gesture engine, and Stark Lab holographic artifact platform for Linux.**

@@ -70,6 +70,10 @@ PANEL_JOBS="${HOLOS_PANEL_JOBS:-${XREAL_PANEL_JOBS:-2}}"
 if cargo build --release --manifest-path "$REPO_ROOT/panel/Cargo.toml" -j "$PANEL_JOBS"; then
   install -m 0755 "$REPO_ROOT/panel/target/release/holos-panel" "$BIN_DIR/holos-panel"
   ln -sfn "$BIN_DIR/holos-panel" "$BIN_DIR/xreal-panel"
+  if [[ -f "$REPO_ROOT/assets/holos-mark.svg" ]]; then
+    mkdir -p "${DATA_DIR}/icons/hicolor/scalable/apps"
+    install -m 0644 "$REPO_ROOT/assets/holos-mark.svg" "${DATA_DIR}/icons/hicolor/scalable/apps/holos.svg"
+  fi
   install -m 0644 "$REPO_ROOT/panel/holos-panel.desktop" "$APP_DIR/holos-panel.desktop"
   rm -f "$APP_DIR/xreal-panel.desktop"
   echo "Installed Holos Control Panel to $BIN_DIR/holos-panel (compat: xreal-panel)"
